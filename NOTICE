@@ -1,0 +1,35 @@
+IoTAPS Library
+Copyright 2026 IoTAPS (https://iotaps.com)
+
+This product includes software developed by IoTAPS.
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+TRADEMARK NOTICE
+----------------
+"IoTAPS" and the IoTAPS logo are trademarks of IoTAPS. In accordance with
+Section 6 of the Apache License, Version 2.0, this license does not grant
+permission to use the trade names, trademarks, service marks, or product
+names of IoTAPS, except as required for reasonable and customary use in
+describing the origin of the Work and reproducing the content of this
+NOTICE file.
+
+CRYPTOGRAPHIC IMPLEMENTATIONS
+-----------------------------
+- SHA-256 (src/iotaps/Sha256.cpp) is implemented from the public FIPS 180-4
+  specification.
+- Ed25519 signature verification and SHA-512 (src/iotaps/Ed25519.cpp)
+  follow the public-domain TweetNaCl algorithm structure by Daniel J.
+  Bernstein, Wesley Janssen, Tanja Lange, Peter Schwabe, Matthew Dempsky,
+  and Sjaak Smetsers.
+
+THIRD-PARTY DEPENDENCIES (NOT BUNDLED)
+--------------------------------------
+This library links against the following external libraries, which remain
+subject to their own respective licenses:
+
+- MQTT (256dpi / Joel Gaehwiler)              — MIT License
+- ArduinoJson (Benoit Blanchon)               — MIT License
+- TinyGSM (optional, cellular adapters)       — LGPL-3.0 License
+- SSLClient (optional, external TLS adapters) — MIT / BearSSL License
+- Ethernet, WiFiNINA, WiFiS3 (Arduino, opt.)  — LGPL-2.1 License
+- OpenSSL (optional, Linux/Raspberry Pi)      — Apache-2.0 License

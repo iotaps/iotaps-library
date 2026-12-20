@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: IoTAPS Cloud Support
+    url: https://iotaps.com
+    about: Account, billing, cloud dashboard, or enterprise deployment support
+  - name: Security Vulnerability Disclosure
+    url: mailto:security@iotaps.com
+    about: Report security vulnerabilities privately to security@iotaps.com

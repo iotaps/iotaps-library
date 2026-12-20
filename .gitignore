@@ -1,0 +1,11 @@
+build/
+dist/
+.pio/
+.vscode/
+*.o
+*.a
+*.elf
+*.bin
+.DS_Store
+iotaps_config.h
+!examples/ConfigHeader/iotaps_config.h

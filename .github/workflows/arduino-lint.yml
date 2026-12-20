@@ -1,0 +1,21 @@
+name: Arduino Library Lint
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  lint:
+    name: Arduino Lint (Strict)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Arduino Lint
+        uses: arduino/arduino-lint-action@v2
+        with:
+          library-manager: submit
+          compliance: strict

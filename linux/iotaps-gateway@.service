@@ -1,0 +1,25 @@
+# One gateway per board: systemctl enable --now iotaps-gateway@ttyACM0
+# The connection: /etc/iotaps/<port>.env, mode 0600, with IOTAPS_DEVICE_ID and IOTAPS_SECRET (the
+# device's Connect tab), or explicit broker IOTAPS_* variables (IOTAPS_HOST, IOTAPS_CLIENT_ID,
+# IOTAPS_USERNAME, IOTAPS_PASSWORD, IOTAPS_TOPIC, IOTAPS_ROOT_CA=/etc/iotaps/root-ca.pem).
+[Unit]
+Description=IoTAPS gateway for the board on /dev/%i
+After=network-online.target dev-%i.device
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/iotaps/%i.env
+Environment=IOTAPS_STATE_DIR=/var/lib/iotaps/%i
+StateDirectory=iotaps/%i
+ExecStart=/usr/local/bin/iotaps-gateway --port /dev/%i
+Restart=always
+RestartSec=5
+DynamicUser=yes
+SupplementaryGroups=dialout
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

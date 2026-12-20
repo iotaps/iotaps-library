@@ -1,0 +1,41 @@
+{
+  "name": "IoTAPS",
+  "version": "1.0.0",
+  "description": "Enterprise IoT device SDK for ESP32, ESP8266, Raspberry Pi Pico W, Arduino Wi-Fi, Ethernet, Cellular (GSM/LTE), Linux, and AVR boards over verified MQTT/TLS.",
+  "keywords": "iotaps, iot, mqtt, tls, esp32, esp8266, rp2040, arduino, ethernet, cellular, gsm, lte, ota, telemetry, datastreams",
+  "homepage": "https://iotaps.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/iotaps/iotaps-library.git"
+  },
+  "license": "Apache-2.0",
+  "authors": [
+    {
+      "name": "IoTAPS",
+      "email": "support@iotaps.com",
+      "url": "https://iotaps.com",
+      "maintainer": true
+    }
+  ],
+  "frameworks": "arduino",
+  "platforms": "*",
+  "dependencies": [
+    { "owner": "256dpi", "name": "MQTT", "version": "^2.5.2" },
+    { "owner": "bblanchon", "name": "ArduinoJson", "version": "^7.2.1" }
+  ],
+  "headers": [
+    "IoTAPS.h",
+    "IoTAPSEthernet.h",
+    "IoTAPSCellular.h",
+    "IoTAPSLink.h"
+  ],
+  "export": {
+    "exclude": [
+      "tests",
+      "tools",
+      "linux/build",
+      "dist",
+      ".github"
+    ]
+  }
+}

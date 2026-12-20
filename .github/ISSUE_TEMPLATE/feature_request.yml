@@ -1,0 +1,19 @@
+name: Feature or Board Request
+description: Request a new hardware board preset, adapter, or SDK capability
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: use_case
+    attributes:
+      label: Industrial / Application Use Case
+      description: Describe the deployment scenario or hardware target
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Capability or Board Details
+      description: Include MCU, board package URL, network interface, and any constraints
+    validations:
+      required: true

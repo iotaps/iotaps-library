@@ -1,0 +1,70 @@
+name: Bug Report
+description: Report a bug in IoTAPS Library (compilation, connectivity, OTA, or hardware behavior)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        Thank you for reporting an issue. Please **redact your `IOTAPS_DEVICE_SECRET` and Wi-Fi password**
+        before submitting logs or sketches.
+  - type: input
+    id: library_version
+    attributes:
+      label: IoTAPS Library Version
+      placeholder: "1.0.0"
+    validations:
+      required: true
+  - type: input
+    id: board
+    attributes:
+      label: Board & MCU
+      description: Exact board model and flash size (e.g., ESP32 DevKit V1 4MB, ESP8266 NodeMCU, Pico W)
+      placeholder: "ESP32 DevKit V1 (4MB)"
+    validations:
+      required: true
+  - type: input
+    id: toolchain
+    attributes:
+      label: IDE & Board Core Version
+      description: Arduino IDE / PlatformIO version and board package version
+      placeholder: "Arduino IDE 2.3.x, esp32 core 3.x"
+    validations:
+      required: true
+  - type: dropdown
+    id: network
+    attributes:
+      label: Network Transport
+      options:
+        - Wi-Fi (built-in)
+        - ESP32 Ethernet
+        - W5100 / W5500 Ethernet
+        - Cellular (GSM / LTE)
+        - Multi-Network Failover
+        - Linux / Raspberry Pi
+        - AVR Serial Gateway
+        - Custom TLS Client
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened?
+      description: Clear description of expected vs. actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Serial Monitor Output (115200 baud)
+      description: Paste relevant logs (redact credentials)
+      render: text
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-Submission Checks
+      options:
+        - label: I have redacted all device secrets and Wi-Fi credentials.
+          required: true
+        - label: I verified this issue is not a security vulnerability (report security issues to security@iotaps.com).
+          required: true
