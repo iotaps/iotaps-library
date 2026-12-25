@@ -40,7 +40,7 @@
 #include <avr/wdt.h>
 #endif
 
-#define IOTAPS_VERSION "1.0.0"
+#define IOTAPS_VERSION "1.0.1"
 #define IOTAPS_UNIVERSAL 1
 #define IOTAPS_LINK_BOARD 1
 #ifndef IOTAPS_LINK_MAX_TEXT
@@ -65,7 +65,7 @@
 struct IoTAPSConfig {
   const char *deviceName = "";
   const char *host = "";
-  uint16_t port = 8883;
+  uint16_t port = 0;
   const char *clientId = "";
   const char *username = "";
   const char *password = "";

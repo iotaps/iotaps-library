@@ -1,6 +1,6 @@
 {
   "name": "IoTAPS",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Enterprise IoT device SDK for ESP32, ESP8266, Raspberry Pi Pico W, Arduino Wi-Fi, Ethernet, Cellular (GSM/LTE), Linux, and AVR boards over verified MQTT/TLS.",
   "keywords": "iotaps, iot, mqtt, tls, esp32, esp8266, rp2040, arduino, ethernet, cellular, gsm, lte, ota, telemetry, datastreams",
   "homepage": "https://iotaps.com",

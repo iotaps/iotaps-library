@@ -53,7 +53,8 @@ SketchDefines defines = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, {
 
 IoTAPSDefines::IoTAPSDefines(const char *deviceId, const char *secret, const char *firmware, const char *templateId,
                              Print *print, void (*dump)(const char *, const char *, const char *, size_t),
-                             IoTAPSBoardRow board, bool (*console)(const String &line), IoTAPSLedDrivers leds) {
+                             IoTAPSBoardRow board, bool (*console)(const String &line), IoTAPSLedDrivers leds,
+                             const char *defaultHost, uint16_t defaultPort, const char *defaultRootCa) {
   if (deviceId != nullptr) {
     defines.deviceId = deviceId;
     defines.secret = secret;
@@ -67,6 +68,7 @@ IoTAPSDefines::IoTAPSDefines(const char *deviceId, const char *secret, const cha
   if (console != nullptr) defines.console = console;
   if (leds.pwm != nullptr) defines.leds.pwm = leds.pwm;
   if (leds.rgb != nullptr) defines.leds.rgb = leds.rgb;
+  P::setDefaults(defaultHost, defaultPort, defaultRootCa);
 }
 
 namespace iotaps {
@@ -1209,13 +1211,13 @@ bool loadConnection() {
     s.conn.wifiSsid = s.compiledSsid;
     s.conn.wifiPassword = s.compiledPassword;
     s.conn.name = cfg.deviceName;
-    s.conn.host = cfg.host;
-    s.conn.port = cfg.port;
+    s.conn.host = hasText(cfg.host) ? cfg.host : P::defaultHost();
+    s.conn.port = cfg.port != 0 ? cfg.port : P::defaultPort();
     s.conn.clientId = cfg.clientId;
     s.conn.username = cfg.username;
     s.conn.password = cfg.password;
     s.conn.topic = cfg.topic;
-    s.conn.caPem = cfg.rootCa;
+    s.conn.caPem = hasText(cfg.rootCa) ? cfg.rootCa : P::defaultRootCa();
     s.savedConnection = false;
     return true;
   }

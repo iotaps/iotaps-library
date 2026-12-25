@@ -3,6 +3,11 @@
 All notable changes to **IoTAPS Library** are documented in this file.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## 1.0.1 — 2026-12-25
+
+- **Sketch-level broker default overrides:** `#define IOTAPS_DEFAULT_HOST`, `#define IOTAPS_DEFAULT_PORT`, and `#define IOTAPS_DEFAULT_ROOT_CA` placed above `#include <IoTAPS.h>` now propagate reliably across translation units (including multi-file sketches, 4-argument `begin()`, `IoTAPSConfig` with default fields, and USB setup protocol 2), while explicit `IoTAPSConfig` fields retain highest priority.
+- **Default TLS port resolution:** `IoTAPSConfig::port` now defaults to `0` (inherit `IOTAPS_DEFAULT_PORT` / `8883`) so custom port defaults in sketches or `Defaults.h` are no longer masked by `8883`.
+
 ## 1.0.0 — 2026-12-20
 
 Initial public release of **IoTAPS Library v1.0.0**.

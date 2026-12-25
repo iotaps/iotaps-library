@@ -147,15 +147,33 @@ bool parseOtaOrder(const char *payload, size_t length, OtaOrder &order, String &
   return true;
 }
 
+namespace {
+// Constant-initialized so IoTAPSDefines constructors in sketch translation units can populate
+// these safely before setup() regardless of static initialization order.
+const char *sketchDefaultHost = nullptr;
+uint16_t sketchDefaultPort = 0;
+const char *sketchDefaultRootCa = nullptr;
+}  // namespace
+
+void setDefaults(const char *host, uint16_t port, const char *rootCa) {
+  if (host != nullptr && host[0] != '\0') sketchDefaultHost = host;
+  if (port != 0) sketchDefaultPort = port;
+  if (rootCa != nullptr && rootCa[0] != '\0') sketchDefaultRootCa = rootCa;
+}
+
+const char *defaultHost() { return sketchDefaultHost != nullptr ? sketchDefaultHost : IOTAPS_DEFAULT_HOST; }
+uint16_t defaultPort() { return sketchDefaultPort != 0 ? sketchDefaultPort : (uint16_t)IOTAPS_DEFAULT_PORT; }
+const char *defaultRootCa() { return sketchDefaultRootCa != nullptr ? sketchDefaultRootCa : IOTAPS_DEFAULT_ROOT_CA; }
+
 Connection deviceConnection(const char *deviceId, const char *secret, const char *host, uint16_t port, const char *rootCa) {
   Connection c;
-  c.host = (host != nullptr && host[0] != '\0') ? host : IOTAPS_DEFAULT_HOST;
-  c.port = port != 0 ? port : (uint16_t)IOTAPS_DEFAULT_PORT;
+  c.host = (host != nullptr && host[0] != '\0') ? host : defaultHost();
+  c.port = port != 0 ? port : defaultPort();
   c.clientId = deviceId;
   c.username = deviceId;
   c.password = secret;
   c.topic = String("v1/d/") + deviceId + "/telemetry";
-  c.caPem = (rootCa != nullptr && rootCa[0] != '\0') ? rootCa : IOTAPS_DEFAULT_ROOT_CA;
+  c.caPem = (rootCa != nullptr && rootCa[0] != '\0') ? rootCa : defaultRootCa();
   c.name = deviceId;
   return c;
 }

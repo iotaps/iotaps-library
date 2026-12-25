@@ -1,4 +1,4 @@
-// IoTAPS Library v1.0.0: connect a board to IoTAPS with datastreams over verified MQTT/TLS.
+// IoTAPS Library v1.0.1: connect a board to IoTAPS with datastreams over verified MQTT/TLS.
 //
 // The shortest sketch: four lines from the device's Connect tab, above the include.
 //
@@ -79,7 +79,7 @@
 #include <functional>
 #include <initializer_list>
 #include <time.h>
-#define IOTAPS_VERSION "1.0.0"
+#define IOTAPS_VERSION "1.0.1"
 #define IOTAPS_UNIVERSAL 1
 
 #include "iotaps/Boards.h"
@@ -124,7 +124,7 @@ struct IoTAPSConfig {
   const char *secret = "";
   const char *deviceName = "";
   const char *host = "";      // empty: IOTAPS_DEFAULT_HOST
-  uint16_t port = 8883;
+  uint16_t port = 0;          // 0: IOTAPS_DEFAULT_PORT (8883)
   // -- Explicit MQTT broker connection (optional custom broker credentials) -----------------
   const char *clientId = "";  // must equal the device id
   const char *username = "";
@@ -635,7 +635,8 @@ struct IoTAPSLedDrivers {
 struct IoTAPSDefines {
   IoTAPSDefines(const char *deviceId, const char *secret, const char *firmware, const char *templateId, Print *print,
                 void (*dump)(const char *direction, const char *topic, const char *payload, size_t length),
-                IoTAPSBoardRow board, bool (*console)(const String &line), IoTAPSLedDrivers leds);
+                IoTAPSBoardRow board, bool (*console)(const String &line), IoTAPSLedDrivers leds,
+                const char *defaultHost = nullptr, uint16_t defaultPort = 0, const char *defaultRootCa = nullptr);
 };
 namespace iotaps {
 // The console's built-in commands; a sketch with IOTAPS_NO_CONSOLE never refers to them, so the
@@ -825,9 +826,25 @@ static IoTAPSDefines iotaps_sketch_defines(
 // rgbLedWrite where an addressable LED does (core 3 and later).
 #if defined(ESP32) && defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3 && \
     ((IOTAPS_STATUS_LED == -3 && IOTAPS_BOARD_LED_RGB) || (IOTAPS_STATUS_LED != -3 && IOTAPS_STATUS_LED_KIND == IOTAPS_LED_RGB))
-        &iotaps::ledRgb});
+        &iotaps::ledRgb},
 #else
-        nullptr});
+        nullptr},
 #endif
+#if defined(IOTAPS_DEFAULT_HOST)
+    IOTAPS_DEFAULT_HOST,
+#else
+    nullptr,
+#endif
+#if defined(IOTAPS_DEFAULT_PORT)
+    (uint16_t)(IOTAPS_DEFAULT_PORT),
+#else
+    0,
+#endif
+#if defined(IOTAPS_DEFAULT_ROOT_CA)
+    IOTAPS_DEFAULT_ROOT_CA
+#else
+    nullptr
+#endif
+);
 #endif
 #endif  // Tier 1

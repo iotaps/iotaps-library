@@ -60,8 +60,14 @@ struct Connection {
   uint16_t port = 0;
 };
 bool readConnection(JsonDocument &doc, Connection &c, bool needsSsid, String &why);
+// Sketch-level #define IOTAPS_DEFAULT_HOST / _PORT / _ROOT_CA overrides, registered before
+// setup() by IoTAPSDefines; empty / 0 falls back to Defaults.h.
+void setDefaults(const char *host, uint16_t port, const char *rootCa);
+const char *defaultHost();
+uint16_t defaultPort();
+const char *defaultRootCa();
 // Device-ID login: username = client ID = deviceId, topics v1/d/<deviceId>/...
-// v1/d/<deviceId>/..., and the host, port and roots given, or else those of Defaults.h.
+// v1/d/<deviceId>/..., and the host, port and roots given, or else sketch/Defaults.h defaults.
 Connection deviceConnection(const char *deviceId, const char *secret, const char *host, uint16_t port, const char *rootCa);
 // A short public ID (dev_7k2m9qx4hp) or a canonical UUID: what the console calls the device ID.
 bool looksLikeDeviceId(const char *value);

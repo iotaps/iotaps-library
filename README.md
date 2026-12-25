@@ -1,6 +1,6 @@
 # IoTAPS Library
 
-[![Version](https://img.shields.io/badge/version-1.0.0-0a6b63.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.0.1-0a6b63.svg)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-ESP32%20%7C%20ESP8266%20%7C%20RP2040%20%7C%20Arduino%20%7C%20Linux-444.svg)](#supported-hardware)
 
@@ -32,7 +32,7 @@ Connect ESP32, ESP8266, Raspberry Pi Pico W / Pico 2 W, Arduino Wi-Fi, Ethernet,
 ### Arduino IDE (Library Manager)
 
 1. Open **Sketch → Include Library → Manage Libraries...**
-2. Search for **IoTAPS** and install **IoTAPS** (`v1.0.0`).
+2. Search for **IoTAPS** and install **IoTAPS** (`v1.0.1`).
 3. When prompted, accept the dependencies: **MQTT** (by Joel Gaehwiler, `>= 2.5.2`) and **ArduinoJson** (by Benoit Blanchon, `^7.2.1`).
 
 ### PlatformIO
@@ -41,7 +41,7 @@ Add IoTAPS and its dependencies to `platformio.ini`:
 
 ```ini
 lib_deps =
-  IoTAPS @ ^1.0.0
+  IoTAPS @ ^1.0.1
   256dpi/MQTT @ ^2.5.2
   bblanchon/ArduinoJson @ ^7.2.1
 ```
@@ -93,6 +93,7 @@ void loop() {
 - **Zero-Code Wi-Fi Provisioning:** Omit Wi-Fi credentials with `IoTAPS.begin()` and include `<IoTAPSWifiSetup.h>` (AP Hotspot) or `<IoTAPSBleSetup.h>` (Bluetooth LE).
 - **Custom Broker / Explicit Credentials:** Populate `IoTAPSConfig` (`host`, `port`, `deviceId`, `secret`, `rootCa`, or explicit `clientId` / `username` / `password` / `topic`) and call `IoTAPS.begin(WIFI_SSID, WIFI_PASSWORD, config)` or `IoTAPS.begin(network, config)`.
 - **Compile-Time Macros (above `#include <IoTAPS.h>`):**
+  - `#define IOTAPS_DEFAULT_HOST "mqtt.example.com"` / `IOTAPS_DEFAULT_PORT` / `IOTAPS_DEFAULT_ROOT_CA` — override the built-in broker host, TLS port, or root CA PEM.
   - `#define IOTAPS_PRINT Serial1` — redirect library output (default `Serial`).
   - `#define IOTAPS_DEBUG` — print MQTT protocol traffic (secrets are always redacted).
   - `#define IOTAPS_NO_LOGO` — omit startup banner from flash.
