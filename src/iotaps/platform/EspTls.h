@@ -44,6 +44,14 @@ class ReservedClient : public Client {
     // this size may land in PSRAM, and freeing it would leave the internal heap as it was (1.0.2).
     reserve_ = static_cast<uint8_t *>(heap_caps_malloc(RESERVE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
   }
+  // The reserve lent to the Bluetooth stack while setup runs (1.0.3, BlePortal.h): no handshake
+  // happens then, and without it Bluedroid ran out of memory beside the hotspot on the classic
+  // ESP32 (an assert in btm_init at every start). hold() takes it back once Bluetooth stopped.
+  static void lend() {
+    if (reserve_ == nullptr) return;
+    heap_caps_free(reserve_);
+    reserve_ = nullptr;
+  }
 
  private:
   static constexpr size_t RESERVE = 48 * 1024;

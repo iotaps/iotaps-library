@@ -52,10 +52,18 @@ class WatchedClient : public Client {
 
 MqttSession::MessageHandler messageHandler = nullptr;
 
-// One late PUBACK is retried on the same TLS session. The stock MQTT client closes the
-// socket on that error, and the next handshake then fails when the largest free block is
-// only about 47 KB.
-const int PUBLISH_ATTEMPTS = 3;
+// A QoS 1 publish waits for its PUBACK for up to this many reply times, on the same TLS session:
+// the stock MQTT client closes the socket on a missed one, and the next handshake then fails when
+// the largest free block is only about 47 KB. The message is sent once (1.0.3). TCP delivers it
+// while the connection lasts, so a late PUBACK still counts. Sending it again on the same
+// connection gave it a new packet ID: the late PUBACK of the first try then failed the second
+// with error -9, and the one of the second failed the next message.
+const uint32_t ACK_WAIT_REPLIES = 3;
+
+// Whether the packet in `buffer` (as lwmqtt reads it, from its first byte) is the PUBACK of `id`.
+bool isPubackOf(const uint8_t *buffer, uint16_t id) {
+  return buffer[0] == 0x40 && buffer[1] == 0x02 && (uint16_t)((buffer[2] << 8) | buffer[3]) == id;
+}
 
 void timerSet(void *ref, uint32_t timeout) {
   auto t = (lwmqtt_arduino_timer_t *)ref;
@@ -206,10 +214,14 @@ class LwmqttSession : public MqttSession {
     message.retained = retained;
     message.qos = (lwmqtt_qos_t)qos;
     lwmqtt_publish_options_t options = lwmqtt_default_publish_options;
-    for (int attempt = 0; attempt < PUBLISH_ATTEMPTS; attempt++) {
-      lastError_ = lwmqtt_publish(&client_, &options, lwmqtt_string(topic), message, timeout_);
-      if (lastError_ == LWMQTT_SUCCESS) return true;
-      if (!watched_.connected() || !ackMissed(lastError_)) break;
+    uint16_t packetId = 0;
+    options.dup_id = &packetId;  // lwmqtt writes the packet ID it gave a QoS 1 message
+    lastError_ = lwmqtt_publish(&client_, &options, lwmqtt_string(topic), message, timeout_);
+    if (lastError_ == LWMQTT_SUCCESS) return true;
+    // No PUBACK within the reply time, or a late one of an earlier message came first: wait on.
+    if (qos > 0 && packetId != 0 && lastError_ == LWMQTT_MISSING_OR_WRONG_PACKET && watched_.connected() &&
+        awaitPuback(packetId)) {
+      return true;
     }
     // The socket is still up: a missed PUBACK is not a reason to start a new handshake.
     // The caller queues the values again. Closing TLS here is what the next handshake
@@ -263,6 +275,27 @@ class LwmqttSession : public MqttSession {
   }
 
  private:
+  // After lwmqtt_publish() gave up on the PUBACK of `id`: the packets that come are read one at a
+  // time (commands are handled as in loop(), PUBACKs of earlier messages passed over) until it
+  // arrives, for up to ACK_WAIT_REPLIES - 1 more reply times. The message is not sent again.
+  bool awaitPuback(uint16_t id) {
+    uint32_t limit = timeout_ * (ACK_WAIT_REPLIES - 1);
+    uint32_t start = millis();
+    for (;;) {
+      uint32_t spent = millis() - start;
+      if (spent >= limit || !watched_.connected()) break;
+      // One packet at most. A read that finds nothing leaves the buffer as it was: never this
+      // PUBACK, which would have ended the wait (or lwmqtt_publish()) when it was read.
+      lastError_ = lwmqtt_yield(&client_, 1, limit - spent);
+      if (lastError_ != LWMQTT_SUCCESS) return false;
+      if (isPubackOf(readBuf_, id)) {
+        lastError_ = LWMQTT_SUCCESS;
+        return true;
+      }
+    }
+    lastError_ = LWMQTT_MISSING_OR_WRONG_PACKET;
+    return false;
+  }
   // A late or missing PUBACK keeps the TLS session. A dead socket or a refused connection does not.
   bool keepAfter(lwmqtt_err_t err) {
     if (watched_.connected() && ackMissed(err)) return true;

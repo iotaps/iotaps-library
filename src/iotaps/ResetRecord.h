@@ -21,6 +21,7 @@ enum ResetStep : uint8_t {
   STEP_OTA,        // an update's download
   STEP_SETUP,      // Wi-Fi setup open
   STEP_SKETCH,     // not a step of its own: the sketch stopped calling IoTAPS.run()
+  STEP_BLUETOOTH,  // 1.0.3: the Bluetooth stack starting for setup (last, so 1.0.2's records read the same)
   STEP_COUNT
 };
 
@@ -76,7 +77,7 @@ inline bool resetValid(const ResetRecord &record) {
 
 inline const char *resetStepName(uint8_t step) {
   static const char *const NAMES[STEP_COUNT] = {"unknown", "start", "wifi", "clock", "connect", "subscribe",
-                                                 "online", "publish", "ota", "setup", "sketch"};
+                                                 "online", "publish", "ota", "setup", "sketch", "bluetooth"};
   return step < STEP_COUNT ? NAMES[step] : "unknown";
 }
 inline const char *plannedName(uint8_t planned) {

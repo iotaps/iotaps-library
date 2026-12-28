@@ -36,6 +36,7 @@
 #include "../NetworkScan.h"
 #include "../Ports.h"
 #include "BleCrypto.h"
+#include "EspTls.h"
 #include "WifiScan.h"
 
 namespace iotaps {
@@ -60,7 +61,12 @@ class BlePortal : public SetupPortal, ScanUser {
 
   bool begin(const SetupInfo &info) override {
     if (on_) return true;
-    if (!BLE.begin(info.hotspot)) return false;
+    // The TLS reserve's 48 KB, for the stack while it runs (1.0.3): no handshake happens in setup.
+    ReservedClient::lend();
+    if (!BLE.begin(info.hotspot)) {
+      ReservedClient::hold();
+      return false;
+    }
     BLE.setMTU(517);  // the most a phone may ask for; the values still fit 23 with a long read
     server_ = BLE.createServer();
     if (!server_) return fail();
@@ -207,11 +213,13 @@ class BlePortal : public SetupPortal, ScanUser {
     // A moment for the last notification to leave before the link goes.
     delay(200);
     BLE.end(false);  // the controller keeps its memory, so Bluetooth can open again in this run
+    ReservedClient::hold();  // the TLS reserve back before the board connects (1.0.3)
   }
 
  private:
   bool fail() {
     BLE.end(false);
+    ReservedClient::hold();
     return false;
   }
 

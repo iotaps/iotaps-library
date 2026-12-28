@@ -484,6 +484,10 @@ struct State {
   // 0 again once this run passed it (startSettled).
   unsigned long crashLoop = 0;
   bool startSettled = false;
+  // Bluetooth setup off for the firmware that runs (1.0.3): the board crashed while the
+  // Bluetooth stack started, with this much memory free (bleOffNew: it was this start that found it).
+  bool bleOff = false, bleOffNew = false;
+  unsigned long bleOffHeap = 0;
   // A new firmware on trial (1.0.2): until it reached IoTAPS, with its version and the time the
   // network was up (the trial's clock). Then on probation until it ran CRASH_WINDOW_S once: a
   // crash loop before that goes back (crashedUpdate: found at this start).
@@ -537,6 +541,9 @@ struct State {
   unsigned long long groupAtMs = 0;
   JsonDocument groupDoc;
   String groups[MAX_GROUPS];
+  // The sequence each group was first sent with, 0 until then: a group that was not acknowledged
+  // goes again with the same message ID, so IoTAPS drops the copy when the first one arrived.
+  unsigned long groupSequences[MAX_GROUPS] = {};
   uint8_t groupCount = 0;
   unsigned long lastGroupAt = 0;
   // Set by the first beginGroup(): a sketch without groups links none of their code.
@@ -591,6 +598,13 @@ const bool TAKES_TRUST_BUNDLES = true;  // the tests give the keys at run time
 const bool TAKES_TRUST_BUNDLES = SIGNING_KEYS_COMPILED_IN;
 #else
 const bool TAKES_TRUST_BUNDLES = false;
+#endif
+// Wi-Fi setup over Bluetooth exists on the ESP32 family only (BlePortal.h); elsewhere the guard for
+// its start (1.0.3) is not linked.
+#if defined(ESP32) || defined(IOTAPS_HOST_TEST)
+const bool BLUETOOTH_SETUP = true;
+#else
+const bool BLUETOOTH_SETUP = false;
 #endif
 
 State &S() {
@@ -675,15 +689,25 @@ void sayText(uint8_t level, const char *format, ...) {
   va_end(args);
   bool isDot = line[0] == '.' && line[1] == '\0';
   bool isDone = strcmp(line, " done\n") == 0;
-  if (theState->dotLineOpen && !isDot && !isDone && line[0] != '\n') {
-    if (theState->cfg.log) textOut().print("\n");
-    if (theState->started && theState->hasConnection) sayRemote(theState->sayLineLevel, "\n");
-    theState->dotLineOpen = false;
+  bool closeDots;
+  {
+    // The sketch's task and the network task both print, and the open line is shared: without
+    // the lock two lines at once came out garbled or not at all on the Logs tab (1.0.3).
+    Guard guard;
+    closeDots = theState->dotLineOpen && !isDot && !isDone && line[0] != '\n';
+    bool remote = theState->started && theState->hasConnection;
+    if (closeDots) {
+      if (remote) sayRemote(theState->sayLineLevel, "\n");
+      theState->dotLineOpen = false;
+    }
+    if (remote) sayRemote(level, line);
+    size_t len = strlen(line);
+    if (len > 0) theState->dotLineOpen = line[len - 1] != '\n';
   }
-  if (theState->cfg.log) textOut().print(line);
-  if (theState->started && theState->hasConnection) sayRemote(level, line);
-  size_t len = strlen(line);
-  if (len > 0) theState->dotLineOpen = line[len - 1] != '\n';
+  if (theState->cfg.log) {
+    if (closeDots) textOut().print("\n");
+    textOut().print(line);
+  }
 }
 #endif
 #if defined(IOTAPS_NO_PRINT)
@@ -990,6 +1014,26 @@ void countStart() {
   } else {
     stats.remove("crash_loop");
   }
+  // The board restarted on its own while the Bluetooth stack started (1.0.3: on the classic ESP32
+  // Bluedroid's memory ran out beside the hotspot, at every start). Bluetooth stays off while this
+  // firmware runs, so setup opens with the hotspot and USB instead of crashing again; another
+  // firmware tries it again.
+  if (BLUETOOTH_SETUP) {
+    String firmwareId = s.updater != nullptr ? s.updater->imageId() : String();
+    if (firmwareId.length() == 0) firmwareId = s.cfg.firmware;
+    if (s.lastResetKnown && s.lastResetPlanned == PLANNED_NONE && s.lastResetStep == STEP_BLUETOOTH && kind != RESET_OTHER) {
+      stats["ble_off"] = firmwareId;
+      stats["ble_off_heap"] = s.lastResetHeap;
+      s.bleOffNew = true;
+    }
+    s.bleOff = !stats["ble_off"].isNull() && firmwareId == (stats["ble_off"] | "");
+    if (s.bleOff) {
+      s.bleOffHeap = stats["ble_off_heap"] | 0UL;
+    } else {
+      stats.remove("ble_off");
+      stats.remove("ble_off_heap");
+    }
+  }
   countBrownouts(stats, kind);
   JsonObjectConst probation = stats["probation"].as<JsonObjectConst>();
   s.probation = !probation.isNull();
@@ -1129,8 +1173,8 @@ String features() {
     // shows; wifi-setup alone also means setup over USB.
     out += out.length() > 0 ? ",softap-setup" : "softap-setup";
   }
-  if (s.net != nullptr && s.net->needsSsid() && s.storeReady && s.plat->bleSetupPortal() != nullptr) {
-    out += out.length() > 0 ? ",ble-setup" : "ble-setup";  // ... and over Bluetooth LE
+  if (s.net != nullptr && s.net->needsSsid() && s.storeReady && s.plat->bleSetupPortal() != nullptr && !s.bleOff) {
+    out += out.length() > 0 ? ",ble-setup" : "ble-setup";  // ... and over Bluetooth LE (not once it crashed, 1.0.3)
   }
   if (rotates()) out += out.length() > 0 ? ",rotate" : "rotate";  // takes a new secret without flashing
   if (s.wifiTopic.length() > 0) out += out.length() > 0 ? ",wifi-remote" : "wifi-remote";  // 1.0.2: Wi-Fi changes from IoTAPS
@@ -1335,8 +1379,18 @@ void startSetup() {
   SetupInfo info = {hotspot.c_str(), s.conn.username.c_str(), s.conn.name.c_str(), s.plat->chip(), s.cfg.firmware, IOTAPS_VERSION, password,
                     s.conn.wifiSsid.c_str(), s.led >= 0, key, rotating ? next : nullptr};
   if (s.portal != nullptr && !s.portal->begin(info)) s.portal = nullptr;
-  s.ble = s.plat->bleSetupPortal();
-  if (s.ble != nullptr && !s.ble->begin(info)) s.ble = nullptr;
+  s.ble = (s.bleOff || !BLUETOOTH_SETUP) ? nullptr : s.plat->bleSetupPortal();
+  if (s.ble != nullptr) {
+    // A crash inside the Bluetooth stack's start is known by this step at the next start
+    // (countStart, 1.0.3), with the memory free just before it.
+    markStep(STEP_BLUETOOTH);
+    bool started = s.ble->begin(info);
+    markStep(STEP_SETUP);
+    if (!started) {
+      sayWarn("\nWi-Fi setup over Bluetooth did not start (%ld KB free)\n", s.plat->freeHeap() / 1024);
+      s.ble = nullptr;
+    }
+  }
   volatile uint8_t *keys[2] = {key, next};  // the portals keep their own copies
   for (volatile uint8_t *k : keys) {
     for (size_t i = 0; i < SETUP_KEY_LENGTH; i++) k[i] = 0;
@@ -1351,6 +1405,10 @@ void startSetup() {
   if (s.ble != nullptr) {
     say("Wi-Fi setup over Bluetooth: \"%s\", from the device's Connect tab in Chrome (setup code %s)\n",
         hotspot.c_str(), setupCode().c_str());
+  } else if (BLUETOOTH_SETUP && s.bleOff && s.plat->bleSetupPortal() != nullptr) {
+    sayWarn("Wi-Fi setup over Bluetooth is off for this firmware: the board restarted while Bluetooth started "
+            "(%lu KB free)\n",
+            s.bleOffHeap / 1024);
   }
 }
 
@@ -1988,38 +2046,59 @@ void drainStored() {
 
 // -- Groups (Library v1) ---------------------------------------------------------------------------
 
-bool takeGroup(String &group) {
+// The oldest waiting group, and the sequence it was first sent with (0: not sent yet).
+bool takeGroup(String &group, unsigned long &sequence) {
   State &s = S();
   Guard guard;
   if (s.groupCount == 0) return false;
   group = s.groups[0];
+  sequence = s.groupSequences[0];
   return true;
 }
 
-void dropGroup() {
+// The oldest group's sequence, while it is still `group`: endGroup() drops the oldest when 8
+// wait, also while the network side sends it.
+void markGroup(const String &group, unsigned long sequence) {
   State &s = S();
   Guard guard;
-  if (s.groupCount == 0) return;
-  for (uint8_t i = 1; i < s.groupCount; i++) s.groups[i - 1] = s.groups[i];
-  s.groups[--s.groupCount] = String();
+  if (s.groupCount > 0 && s.groups[0] == group) s.groupSequences[0] = sequence;
 }
 
-// Online: one group a quarter second, as its own envelope with measured_at.
+void dropGroup(const String &group) {
+  State &s = S();
+  Guard guard;
+  if (s.groupCount == 0 || s.groups[0] != group) return;
+  for (uint8_t i = 1; i < s.groupCount; i++) {
+    s.groups[i - 1] = s.groups[i];
+    s.groupSequences[i - 1] = s.groupSequences[i];
+  }
+  s.groupCount--;
+  s.groups[s.groupCount] = String();
+  s.groupSequences[s.groupCount] = 0;
+}
+
+// Online: one group a quarter second, as its own envelope with measured_at. A group the broker
+// did not acknowledge is sent again with the message ID it had (1.0.3): an acknowledgement can
+// be late while the message arrived, and IoTAPS keeps one message per ID.
 void sendGroups() {
   State &s = S();
   String group;
-  if (millis() - s.lastGroupAt < 250 || !takeGroup(group)) return;
+  unsigned long sequence = 0;
+  if (millis() - s.lastGroupAt < 250 || !takeGroup(group, sequence)) return;
   s.lastGroupAt = millis();
   int space = group.indexOf(' ');
   unsigned long long at = strtoull(group.c_str(), nullptr, 10);
   JsonDocument metrics;
   if (space < 0 || deserializeJson(metrics, group.c_str() + space + 1, group.length() - space - 1) != DeserializationError::Ok) {
-    dropGroup();
+    dropGroup(group);
     return;
   }
-  s.sequence++;
+  if (sequence == 0) {
+    sequence = ++s.sequence;
+    markGroup(group, sequence);
+  }
   JsonDocument doc;
-  P::EnvelopeHeader header = {s.bootId, s.sequence, currentTime()};
+  P::EnvelopeHeader header = {s.bootId, sequence, currentTime()};
   P::buildEnvelope(doc, header, metrics.as<JsonObjectConst>(), JsonObjectConst());
   if (at >= (unsigned long long)P::CLOCK_VALID_AFTER * 1000ULL) {
     char measured[32];
@@ -2030,12 +2109,12 @@ void sendGroups() {
   serializeJson(doc, payload);
   if (payload.length() > budget()) {
     sayWarn("A group of %u values is too large for one message: dropped\n", (unsigned)metrics.as<JsonObject>().size());
-    dropGroup();
+    dropGroup(group);
     return;
   }
   if (publishMessage(s.conn.topic.c_str(), payload.c_str(), payload.length(), false, 1)) {
-    say("#%lu sent (a group of %u values), acknowledged by the broker\n", s.sequence, (unsigned)metrics.as<JsonObject>().size());
-    dropGroup();
+    say("#%lu sent (a group of %u values), acknowledged by the broker\n", sequence, (unsigned)metrics.as<JsonObject>().size());
+    dropGroup(group);
   }
 }
 
@@ -2054,19 +2133,21 @@ void storeGroups() {
   State &s = S();
   if (!s.offline.storing()) return;
   String group;
-  while (takeGroup(group)) {
+  unsigned long sequence = 0;
+  while (takeGroup(group, sequence)) {
     int space = group.indexOf(' ');
     unsigned long long at = strtoull(group.c_str(), nullptr, 10);
     if (space < 0) {
-      dropGroup();
+      dropGroup(group);
       continue;
     }
-    s.sequence++;
+    // A group sent before keeps its message ID: IoTAPS may have it already (1.0.3).
+    if (sequence == 0) sequence = ++s.sequence;
     char head[80];
     unsigned long seconds = at >= (unsigned long long)P::CLOCK_VALID_AFTER * 1000ULL ? (unsigned long)(at / 1000ULL) : 0;
-    snprintf(head, sizeof(head), "%lu %lu %s %s-%lu ", seconds, millis(), s.bootId, s.bootId, s.sequence);
+    snprintf(head, sizeof(head), "%lu %lu %s %s-%lu ", seconds, millis(), s.bootId, s.bootId, sequence);
     if (!s.offline.push(String(head) + (group.c_str() + space + 1))) break;
-    dropGroup();
+    dropGroup(group);
   }
 }
 
@@ -5254,9 +5335,13 @@ void IoTAPSClass::endGroup() {
   Guard guard;
   if (s.groupCount >= MAX_GROUPS) {
     say("endGroup: %u groups wait already; the oldest is dropped\n", (unsigned)MAX_GROUPS);
-    for (uint8_t i = 1; i < s.groupCount; i++) s.groups[i - 1] = s.groups[i];
+    for (uint8_t i = 1; i < s.groupCount; i++) {
+      s.groups[i - 1] = s.groups[i];
+      s.groupSequences[i - 1] = s.groupSequences[i];
+    }
     s.groupCount--;
   }
+  s.groupSequences[s.groupCount] = 0;
   s.groups[s.groupCount++] = head + values;
 }
 
