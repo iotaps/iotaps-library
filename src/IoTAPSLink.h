@@ -40,7 +40,7 @@
 #include <avr/wdt.h>
 #endif
 
-#define IOTAPS_VERSION "1.0.1"
+#define IOTAPS_VERSION "1.0.2"
 #define IOTAPS_UNIVERSAL 1
 #define IOTAPS_LINK_BOARD 1
 #ifndef IOTAPS_LINK_MAX_TEXT
@@ -291,6 +291,15 @@ class IoTAPSLinkClass {
   // A Tier 1 sketch, unchanged: the link runs on Serial (begin it in setup()).
   void begin(const char *, const char *, const IoTAPSConfig &config) {
     begin(Serial, config.firmware, config.log && config.showLogo);
+  }
+  // Waits like delay() and keeps the link to the gateway alive meanwhile (1.0.2). On a link board
+  // the command handlers may run inside it, as they do from run().
+  void delay(unsigned long ms) {
+    unsigned long start = millis();
+    while (millis() - start < ms) {
+      run();
+      ::delay(1);
+    }
   }
 
   void run() {

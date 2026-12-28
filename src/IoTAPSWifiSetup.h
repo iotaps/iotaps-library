@@ -1,6 +1,7 @@
 // Wi-Fi setup without code: include this beside <IoTAPS.h> and a
-// sketch with no Wi-Fi in it opens the hotspot "IoTAPS-<device ID>" with a page at
-// http://192.168.4.1 that asks for the network, its password and the setup code (examples/WifiSetup).
+// sketch with no Wi-Fi in it opens the WPA2 hotspot "IoTAPS-<device ID>" (its password is on the
+// device's Connect tab and the Serial monitor); joining it opens the page at http://192.168.4.1
+// by itself, which asks for the network, its password and the setup code (examples/WifiSetup).
 // It opens again whenever the Wi-Fi has been down for 5 minutes (setupAfterMs), also on a board
 // that was online and has the Wi-Fi in its sketch: the hotspot stays 10 minutes
 // (IoTAPS.setConfigTimeout), then the board tries its Wi-Fi for 5 minutes, and so on

@@ -30,7 +30,10 @@ class IoTAPSEsp32Ethernet : public iotaps::Network {
   bool step(unsigned long) override { return ETH.linkUp() && ETH.localIP()[0] != 0; }
   void reset() override { tls_.broker().stop(); }
   String describe() override { return "IP " + ETH.localIP().toString() + (ETH.fullDuplex() ? ", full duplex" : ""); }
+  void trustMode(uint8_t mode) override { tls_.mode(mode); }
   bool trust(const char *pem) override { return tls_.trust(pem); }
+  const char *trustKind() override { return tls_.kind(); }
+  bool trustUpdates() override { return iotaps::EspTls::takesBundles; }
   Client &secure() override { return tls_.broker(); }
   Client &secureFor(const char *host, uint16_t port) override { return tls_.download(host, port); }
   void setTimeouts(unsigned long tcpMs, uint16_t tlsSeconds) override { tls_.setTimeouts(tcpMs, tlsSeconds); }

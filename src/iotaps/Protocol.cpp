@@ -53,14 +53,28 @@ uint16_t clampHeartbeat(long seconds) {
   return (uint16_t)seconds;
 }
 
-void statusPayload(char *out, size_t size, bool online, const char *session, uint16_t heartbeatSeconds) {
+void statusPayload(char *out, size_t size, bool online, const char *session, uint16_t heartbeatSeconds,
+                   const char *reason) {
   if (online) {
     snprintf(out, size, "{\"schema_version\":1,\"state\":\"online\",\"session\":\"%s\",\"heartbeat_s\":%u}", session,
              (unsigned)clampHeartbeat(heartbeatSeconds));
+    return;
+  }
+  // One format for both "offline"s (constant text takes RAM on the ESP8266).
+  int used = snprintf(out, size, "{\"schema_version\":1,\"state\":\"offline\",\"session\":\"%s\"", session);
+  if (used < 0 || (size_t)used >= size) return;
+  if (reason != nullptr) {
+    snprintf(out + used, size - used, ",\"reason\":\"%s\"}", reason);
   } else {
-    snprintf(out, size, "{\"schema_version\":1,\"state\":\"offline\",\"session\":\"%s\"}", session);
+    snprintf(out + used, size - used, "}");
   }
 }
+
+const char *const REASON_RESTART = "restart";
+const char *const REASON_UPDATE = "update";
+const char *const REASON_SETUP = "setup";
+const char *const REASON_CONSOLE = "console";
+const char *const WIFI_POWER_KEY = "iotaps_wifi_power";
 
 static bool endsWithKey(const char *topic, const char *key) {
   size_t topicLength = strlen(topic), keyLength = strlen(key);
@@ -128,8 +142,9 @@ bool parseOtaOrder(const char *payload, size_t length, OtaOrder &order, String &
   order.sha256 = doc["sha256"] | "";
   order.size = doc["size"] | 0UL;
   order.templateId = doc["template_id"] | "";
+  order.downgrade = doc["downgrade"] | false;
   uint8_t signatures = 0;
-  for (JsonObjectConst item : doc["signatures"].as<JsonArrayConst>()) {
+  for (JsonObjectConst item : doc["signatures_v2"].as<JsonArrayConst>()) {
     if (signatures == 2) break;
     order.sigKey[signatures] = item["key"] | "";
     order.sigHex[signatures] = item["sig"] | "";
@@ -145,6 +160,138 @@ bool parseOtaOrder(const char *payload, size_t length, OtaOrder &order, String &
   }
   why = "";
   return true;
+}
+
+String otaSigningMessage(const OtaOrder &order) {
+  String sha = order.sha256;
+  sha.toLowerCase();
+  String message = IOTAPS_FLASH_TEXT("iotaps-ota/2 ");
+  message += sha;
+  message += ' ';
+  message += String((unsigned long)order.size);
+  message += ' ';
+  if (order.templateId.length() > 0) {
+    message += order.templateId;
+  } else {
+    message += '-';
+  }
+  message += ' ';
+  if (order.downgrade) {
+    message += IOTAPS_FLASH_TEXT("downgrade ");
+  } else {
+    message += IOTAPS_FLASH_TEXT("update ");
+  }
+  message += order.version;
+  return message;
+}
+
+namespace {
+// YYYY-MM-DD, digits where they belong (the calendar is the platform's to check).
+bool isoDay(const char *text) {
+  if (strlen(text) != 10 || text[4] != '-' || text[7] != '-') return false;
+  for (size_t i = 0; i < 10; i++) {
+    if (i != 4 && i != 7 && !isdigit((unsigned char)text[i])) return false;
+  }
+  return true;
+}
+}  // namespace
+
+bool parseTrustManifest(const char *payload, size_t length, TrustManifest &out, String &why) {
+  why = "";
+  JsonDocument doc;
+  if (length == 0 || deserializeJson(doc, payload, length) != DeserializationError::Ok) return false;
+  if (doc["schema_version"].as<int>() != 1) return false;
+  out.version = doc["version"] | 0L;
+  snprintf(out.expires, sizeof(out.expires), "%s", (const char *)(doc["expires"] | ""));
+  out.size = doc["size"] | 0UL;
+  const char *sha = doc["sha256"] | "";
+  bool shaFits = strlen(sha) == 64;
+  for (size_t i = 0; shaFits && i < 64; i++) {
+    shaFits = isxdigit((unsigned char)sha[i]) != 0;
+    out.sha256[i] = (char)tolower((unsigned char)sha[i]);
+  }
+  int givenParts = doc["parts"] | 0;
+  out.parts = givenParts > 0 && givenParts <= (int)TRUST_MAX_PARTS ? (uint8_t)givenParts : 0;
+  uint8_t signatures = 0;
+  for (JsonObjectConst item : doc["signatures"].as<JsonArrayConst>()) {
+    if (signatures == 2) break;
+    out.sigKey[signatures] = item["key"] | "";
+    out.sigHex[signatures] = item["sig"] | "";
+    signatures++;
+  }
+  size_t parts = (out.size + TRUST_PART_BYTES - 1) / TRUST_PART_BYTES;
+  if (out.version < 1 || !isoDay(out.expires) || !shaFits || out.size == 0 || out.size > TRUST_MAX_BYTES ||
+      out.parts != parts) {
+    why = IOTAPS_FLASH_TEXT("the trust bundle's manifest is incomplete");
+    return false;
+  }
+  return true;
+}
+
+String trustSigningMessage(const TrustManifest &manifest) {
+  char message[112];
+  snprintf(message, sizeof(message), "iotaps-trust/1 %ld %s %s %lu", manifest.version, manifest.expires, manifest.sha256,
+           (unsigned long)manifest.size);
+  return String(message);
+}
+
+uint8_t trustPartIndex(const char *topic) {
+  size_t prefix = sizeof(TRUST_TOPIC) - 1;
+  if (topic == nullptr || strncmp(topic, TRUST_TOPIC, prefix) != 0 || topic[prefix] != '/') return 0;
+  const char *index = topic + prefix + 1;
+  if (index[0] < '1' || index[0] > '0' + (char)TRUST_MAX_PARTS || index[1] != '\0') return 0;
+  return (uint8_t)(index[0] - '0');
+}
+
+namespace {
+bool digit(char c) { return c >= '0' && c <= '9'; }
+// A run of 1 to 4 digits at text[at]: its value, and where it ends; false for none or a longer one.
+bool number(const char *text, size_t &at, uint16_t &value) {
+  size_t start = at;
+  value = 0;
+  while (digit(text[at])) value = (uint16_t)(value * 10 + (text[at++] - '0'));
+  return at > start && at - start <= 4;
+}
+}  // namespace
+
+bool firmwareVersion(const char *text, uint16_t out[3]) {
+  if (text == nullptr) return false;
+  for (size_t i = 0; text[i] != '\0'; i++) {
+    if (!digit(text[i]) || (i > 0 && (digit(text[i - 1]) || text[i - 1] == '.'))) continue;
+    size_t at = i;
+    uint16_t major, minor, patch = 0;
+    if (!number(text, at, major) || text[at] != '.') continue;
+    at++;
+    if (!number(text, at, minor)) continue;
+    if (text[at] == '.') {
+      size_t third = at + 1;
+      uint16_t value;
+      if (number(text, third, value)) patch = value;
+    }
+    out[0] = major, out[1] = minor, out[2] = patch;
+    return true;
+  }
+  return false;
+}
+
+bool olderFirmware(const char *wanted, const char *firmware) {
+  if (firmware == nullptr) return false;
+  // The name this library gives a sketch that names none ("iotaps-arduino 1.0.2"): the library's
+  // version, not the sketch's. (The platform also knows the link and older libraries' names.)
+  const char *name = "iotaps-arduino ";
+  size_t i = 0;
+  while (name[i] != '\0' && tolower((unsigned char)firmware[i]) == name[i]) i++;
+  if (name[i] == '\0') return false;
+  // The platform keeps the first 64 characters of the firmware attribute.
+  char running[65];
+  strncpy(running, firmware, sizeof(running) - 1);
+  running[sizeof(running) - 1] = '\0';
+  uint16_t want[3], have[3];
+  if (!firmwareVersion(wanted, want) || !firmwareVersion(running, have)) return false;
+  for (int i = 0; i < 3; i++) {
+    if (want[i] != have[i]) return want[i] < have[i];
+  }
+  return false;
 }
 
 namespace {

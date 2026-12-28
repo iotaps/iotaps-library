@@ -129,9 +129,8 @@ String OtaDownload::body(Client &client, bool chunked, long contentLength, const
   }
   char hex[65];
   sha_.finishHex(hex);
+  // The order's signature was checked before the download (otaRefusal): the image is the one it names.
   if (!order.sha256.equalsIgnoreCase(hex)) return "the image's SHA-256 does not match the order";
-  String unsigned_ = checkSignature(order);
-  if (unsigned_.length() > 0) return unsigned_;
   // Verified: the held-back bytes complete the image.
   if (held_ > 0 && !updater_.write(hold_, held_, why)) return "cannot write the update: " + why;
   if (!updater_.end(why)) return "cannot finish the update: " + why;
@@ -175,23 +174,58 @@ void trustSigningKeyForTests(const char *id, const char *hex) {
 }
 #endif
 
-// "" when the platform signed this image (or this build has no keys); else why not.
-String OtaDownload::checkSignature(const protocol::OtaOrder &order) {
-  if (!signingKeysBuiltIn()) return "";
-  String message = String("iotaps-ota/1 ") + order.sha256 + " " + String((unsigned long)order.size);
-  message.toLowerCase();
+namespace {
+enum Signed { SIGNED, BAD_SIGNATURE, NO_KNOWN_KEY };
+// Whether one of up to two signatures (key ID, hex) over `message` is by a key this board trusts.
+Signed signedBy(const String &message, const String keys[2], const String sigs[2]) {
   for (const SigningKey *key = trusted; key->id != nullptr; key++) {
     for (int i = 0; i < 2; i++) {
-      if (order.sigKey[i] != key->id) continue;
+      if (keys[i] != key->id) continue;
       uint8_t publicKey[32], signature[64];
-      if (fromHex(key->hex, publicKey, 32) && fromHex(order.sigHex[i], signature, 64) &&
-          ed25519Verify(signature, (const uint8_t *)message.c_str(), message.length(), publicKey)) {
-        return "";
+      if (!fromHex(key->hex, publicKey, 32) || !fromHex(sigs[i], signature, 64) ||
+          !ed25519Verify(signature, (const uint8_t *)message.c_str(), message.length(), publicKey)) {
+        return BAD_SIGNATURE;
       }
-      return "the update's signature is not the platform's";
+      return SIGNED;
     }
   }
-  return "the update is not signed with a key this board trusts";
+  return NO_KNOWN_KEY;
+}
+}  // namespace
+
+String otaRefusal(const protocol::OtaOrder &order, const char *firmware) {
+  if (!signingKeysBuiltIn()) return String();
+  if (order.sigKey[0].length() == 0) return IOTAPS_FLASH_TEXT("the update order has no v2 signature (IoTAPS Library 1.0.2 needs one)");
+  switch (signedBy(protocol::otaSigningMessage(order), order.sigKey, order.sigHex)) {
+    case SIGNED:
+      break;
+    case BAD_SIGNATURE:
+      return IOTAPS_FLASH_TEXT("the update's signature is not the platform's");
+    default:
+      return IOTAPS_FLASH_TEXT("the update is not signed with a key this board trusts");
+  }
+  // An older image goes only where IoTAPS was asked for it: an old order sent again cannot take the
+  // board back to an old firmware.
+  if (!order.downgrade && protocol::olderFirmware(order.version.c_str(), firmware)) {
+    String why = order.version;
+    why += IOTAPS_FLASH_TEXT(" is older than the running firmware (");
+    why += String(firmware).substring(0, 64);
+    why += IOTAPS_FLASH_TEXT(") and the order is not a downgrade");
+    return why;
+  }
+  return String();
+}
+
+String trustRefusal(const protocol::TrustManifest &manifest) {
+  if (!signingKeysBuiltIn()) return IOTAPS_FLASH_TEXT("this board has no platform keys to check it with");
+  switch (signedBy(protocol::trustSigningMessage(manifest), manifest.sigKey, manifest.sigHex)) {
+    case SIGNED:
+      return String();
+    case BAD_SIGNATURE:
+      return IOTAPS_FLASH_TEXT("its signature is not the platform's");
+    default:
+      return IOTAPS_FLASH_TEXT("it is not signed with a key this board trusts");
+  }
 }
 
 String OtaDownload::fetch(Client &client, const String &host, uint16_t port, const String &path,

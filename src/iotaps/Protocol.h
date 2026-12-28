@@ -7,6 +7,14 @@
 #include <ArduinoJson.h>
 #include <time.h>
 
+// Constant text the library builds Strings from, kept in flash on the ESP8266, where a literal
+// takes RAM (1.0.2; Core.cpp's TEXT() does the same).
+#if defined(ESP8266)
+#define IOTAPS_FLASH_TEXT(text) F(text)
+#else
+#define IOTAPS_FLASH_TEXT(text) text
+#endif
+
 namespace iotaps {
 namespace protocol {
 
@@ -19,6 +27,12 @@ const long long MAX_SAFE_INTEGER = 9007199254740991LL;  // 2^53 - 1: larger whol
 const uint16_t HEARTBEAT_MIN_SECONDS = 10;
 const uint16_t HEARTBEAT_MAX_SECONDS = 3600;
 const size_t STATUS_BUFFER = 112;   // the longest status message is 104 bytes (IoTAPS accepts 256)
+// Why a clean "offline" leaves (1.0.2): the console shows a restart or an update as such, and
+// offline alerts wait (contracts/presence.py PLANNED_GAPS). Never in the will.
+extern const char *const REASON_RESTART, *const REASON_UPDATE, *const REASON_SETUP, *const REASON_CONSOLE;
+// The library's own command key (1.0.2, never a sketch's): the console's "Restore full power"
+// after brownout restarts lowered the Wi-Fi's transmit power (contracts/system_metrics.py).
+extern const char *const WIFI_POWER_KEY;
 const time_t CLOCK_VALID_AFTER = 1700000000;  // 2023-11-14: earlier means "not set yet"
 
 // A datastream key or attribute name: [A-Za-z_][A-Za-z0-9_.-]{0,63}.
@@ -29,8 +43,9 @@ String cleanText(const String &text, size_t limit);
 uint16_t clampHeartbeat(long seconds);
 
 // {"schema_version":1,"state":"online","session":"...","heartbeat_s":120}, or "offline"
-// without heartbeat_s.
-void statusPayload(char *out, size_t size, bool online, const char *session, uint16_t heartbeatSeconds);
+// without heartbeat_s, with "reason" when one is given (1.0.2).
+void statusPayload(char *out, size_t size, bool online, const char *session, uint16_t heartbeatSeconds,
+                   const char *reason = nullptr);
 
 // A command on .../commands/<key>. Kind: 0 text, 1 boolean, 2 number (IoTAPSParam::Kind).
 struct Command {
@@ -45,12 +60,49 @@ CommandResult decodeCommand(const char *topic, const char *payload, size_t lengt
 struct OtaOrder {
   String id, version, url, sha256;
   size_t size = 0;
-  // Up to two signatures: the key ID and the signature in hex (128 digits).
+  // Up to two signatures of `signatures_v2` (1.0.2): the key ID and the signature in hex (128
+  // digits). The v1 ones (`signatures`, the image only) are for older boards.
   String sigKey[2], sigHex[2];
   // The device type the image is for (`tpl_...`); empty: any.
   String templateId;
+  // IoTAPS was asked for an image older than the board's firmware (1.0.2, signed in v2).
+  bool downgrade = false;
 };
 bool parseOtaOrder(const char *payload, size_t length, OtaOrder &out, String &why);
+// A trust bundle from IoTAPS (1.0.2; backend contracts/trust_bundle.py): roots for the
+// broker's certificate, retained on TRUST_TOPIC for every board. The manifest names the bundle and
+// carries the platform's signatures; the PEM itself comes in slices of TRUST_PART_BYTES on
+// TRUST_TOPIC/1 to /4, so every message fits the board's MQTT buffer.
+const char TRUST_TOPIC[] = "v1/trust";
+const char TRUST_PARTS_FILTER[] = "v1/trust/+";
+const size_t TRUST_PART_BYTES = 1536;
+const size_t TRUST_MAX_PARTS = 4;
+const size_t TRUST_MAX_BYTES = TRUST_PART_BYTES * TRUST_MAX_PARTS;
+struct TrustManifest {
+  long version = 0;
+  char expires[11] = {0};  // YYYY-MM-DD (UTC): the last day the bundle is used
+  size_t size = 0;         // bytes of PEM
+  char sha256[65] = {0};   // of the PEM, lowercase hex
+  uint8_t parts = 0;
+  String sigKey[2], sigHex[2];  // up to two of `signatures`: key ID and Ed25519 signature in hex
+};
+// False for anything that is not a usable manifest; `why` is empty when the payload is not one at
+// all (a cleared topic), else what is wrong with it.
+bool parseTrustManifest(const char *payload, size_t length, TrustManifest &out, String &why);
+// What the signatures cover: "iotaps-trust/1 <version> <expires> <sha256> <size>".
+String trustSigningMessage(const TrustManifest &manifest);
+// The slice a topic carries: "v1/trust/2" -> 2; 0 for any other topic.
+uint8_t trustPartIndex(const char *topic);
+// What the v2 signature covers (1.0.2): "iotaps-ota/2 <sha256> <size> <template_id or -> <update or
+// downgrade> <version>" (backend/src/iotaps/api/firmware_signing.py `signing_message_v2`).
+String otaSigningMessage(const OtaOrder &order);
+// A firmware's version as IoTAPS compares them (contracts/firmware.py `firmware_version`): the
+// first N.N or N.N.N (1 to 4 digits each) not preceded by a digit or a dot and not followed by a
+// digit, so "my-sensor 1.4.2", "3.0+1a2b3c4d" and "v2.1-rc1" have one, "build 37" none.
+bool firmwareVersion(const char *text, uint16_t out[3]);
+// Whether `wanted` is older than the running `firmware` (1.0.2). False when either has no version,
+// or the firmware is the library's own name ("iotaps-arduino 1.0.2": the sketch named none).
+bool olderFirmware(const char *wanted, const char *firmware);
 // "https://host[:port]/path" -> host, port, path; false for anything else.
 bool splitHttpsUrl(const String &url, String &host, uint16_t &port, String &path);
 

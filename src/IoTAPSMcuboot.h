@@ -4,7 +4,7 @@
 //   does, writing the image to the QSPI flash (partition 2, FAT, /fs/update.bin) as it arrives;
 // - only once the image matched, asks MCUboot to try it at the next start, and restarts;
 // - keeps the new firmware when it reaches IoTAPS, and restarts into the previous one when it has
-//   not after 10 minutes (MCUboot then swaps back).
+//   not after 10 minutes with the network up, or an hour in all (MCUboot then swaps back).
 // What the board needs, once (README, "Updates over the air"):
 // 1. The MCUboot bootloader: File > Examples > STM32H747_System > STM32H747_manageBootloader,
 //    choosing MCUboot (keep the default keys, or flash your own with MCUboot > enableSecurity).

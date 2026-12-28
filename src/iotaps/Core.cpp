@@ -22,6 +22,9 @@
 #include "MultiNetwork.h"
 #include "OfflineLog.h"
 #include "Ota.h"
+#include "SetupCode.h"
+#include "WifiChange.h"
+#include "WifiList.h"
 #if defined(ARDUINO_ARCH_MBED)
 #include <mbed.h>  // set_time
 #endif
@@ -154,6 +157,51 @@ const unsigned long HOLD_FOR_CONSOLE_MS = 120000;
 const unsigned long READY_EVERY_MS = 3000;      // "not set up yet" reminders on the serial port
 const unsigned long MAX_BACKOFF_MS = 30000;
 const unsigned long STABLE_LINK_MS = 60000;  // a shorter connection does not reset the backoff
+const unsigned long RECONNECT_SPREAD_MS = 5000;  // the first retry after a stable link (1.0.2)
+// A link the network reports down while connected (a Wi-Fi drop) closes the session after this
+// grace (a roam); the link is asked at most every LINK_CHECK_MS (1.0.2).
+const unsigned long LINK_DOWN_GRACE_MS = 3000;
+// Several Wi-Fi networks (1.0.2): this long up without reaching IoTAPS over it, the others go first.
+const unsigned long WIFI_NO_IOTAPS_MS = 300000;
+// A Wi-Fi change from IoTAPS (1.0.2): IoTAPS reached over the new network within this, or back.
+const unsigned long WIFI_CHANGE_TRIAL_MS = 90000;
+const unsigned long LINK_CHECK_MS = 250;
+// TLS without memory for its handshake: mbedTLS (ESP32) and BearSSL (ESP8266, Pico W, SSLClient)
+// say so with these; this many in a row since the last connection restart the board (1.0.2).
+const int TLS_NO_MEMORY_MBEDTLS = -32512;
+const int TLS_NO_MEMORY_BEARSSL = -1000;
+const uint8_t TLS_MEMORY_FAILURES = 5;
+// Wi-Fi setup (1.0.2): a network sent from the page or over Bluetooth is joined for at most
+// SETUP_TRY_MS before it is kept. After SETUP_CODE_TRIES wrong setup codes in a row none is checked
+// for SETUP_LOCK_MS, then twice as long after each next run of them, at most SETUP_LOCK_MAX_MS
+// (a board without Wi-Fi keeps setup open for good); closing setup starts over.
+const unsigned long SETUP_TRY_MS = 20000;
+const uint8_t SETUP_CODE_TRIES = 5;
+const unsigned long SETUP_LOCK_MS = 30000;
+const unsigned long SETUP_LOCK_MAX_MS = 900000;
+// Once the board joined a network sent from the hotspot's page, the hotspot stays up to
+// SETUP_LINGER_MS while the board reaches IoTAPS, then SETUP_ONLINE_MS for the page to say so.
+const unsigned long SETUP_LINGER_MS = 30000;
+const unsigned long SETUP_ONLINE_MS = 5000;
+// A crash loop (1.0.2): this many watchdog or crash restarts in a row, each within CRASH_WINDOW_S
+// of starting. An update that crash-loops before it has once run that long goes back.
+const uint32_t CRASH_WINDOW_S = 120;
+const unsigned long CRASH_LOOP = 3;
+const char *const UPDATED_TO = "updated to ";  // the outcome a finished download leaves
+// Memory below the chip's floor this long restarts the board (lowMemoryRestart, 1.0.2); checked
+// once a second.
+const unsigned long LOW_MEMORY_MS = 600000;
+const unsigned long MEMORY_CHECK_MS = 1000;
+// Brownout restarts in a row, each soon after starting, lower the Wi-Fi's transmit power one step
+// of these (dBm), kept in the store (1.0.2). The radio's peaks are what a weak supply cannot carry.
+const uint8_t BROWNOUTS_TO_LOWER = 2;
+const uint8_t TX_STEPS_DBM[] = {17, 15, 13, 11};
+const uint8_t TX_STEPS = sizeof(TX_STEPS_DBM);
+const float FULL_TX_DBM = 19.5f;  // the ESP32 driver's highest setting (WIFI_POWER_19_5dBm)
+// The keepalive IoTAPSConfig starts with, and the most IoTAPS's broker takes (Mosquitto
+// max_keepalive): above it an MQTT 3.1.1 CONNECT is refused with CONNACK 2 (1.0.2).
+const uint16_t LIBRARY_KEEPALIVE_S = 45;
+const uint16_t BROKER_MAX_KEEPALIVE_S = 300;
 const unsigned long CLOCK_HTTP_AFTER_MS = 15000;
 const unsigned long CLOCK_HTTP_RETRY_MS = 20000;
 const unsigned long CLOCK_HTTP_TIMEOUT_MS = 4000;
@@ -331,14 +379,38 @@ struct State {
   // the next connection (0: none waiting).
   uint8_t sketchOwns = 0;
   uint16_t pendingKeepAlive = 0;
-  // Wi-Fi setup: in setup, the hotspot (nullptr: USB only), when it began, the network
-  // came from an earlier setup, the setup pin held since.
+  // Wi-Fi setup: in setup, the hotspot (nullptr: USB only), when it began, the setup pin held
+  // since.
   bool inSetup = false;
   SetupPortal *portal = nullptr;
   SetupPortal *ble = nullptr;  // Bluetooth LE setup, beside the hotspot
   unsigned long setupStartedAt = 0;
-  bool wifiSaved = false;
   unsigned long pinLowSince = 0;
+  // Several Wi-Fi networks (1.0.2, WifiList.h): the ones Wi-Fi setup saved (read once), the
+  // sketch's own (begin()'s first, then addWifi()'s), the networks to try, and the chooser that
+  // joins one where there are several; when the network in use came up.
+  WifiList savedWifi;
+  bool wifiLoaded = false;
+  WifiNetwork addedWifi[WIFI_SKETCH_MAX - 1];
+  uint8_t addedWifiCount = 0;
+  WifiNetwork sketchWifi[WIFI_SKETCH_MAX];
+  uint8_t sketchWifiCount = 0;
+  WifiCandidates wifiList;
+  WifiChooser wifiChooser;
+  bool wifiChoosing = false;
+  unsigned long wifiUpAt = 0;
+  // 1.0.2: the network a request is trying (tryFrom: where its answer goes; nullptr: none), and
+  // the wrong setup codes in a row, the lock they set (lockedAt 0: none) and the next one's length.
+  SetupPortal *tryFrom = nullptr;
+  String trySsid, tryPassword;
+  unsigned long tryStartedAt = 0;
+  uint8_t codeFailures = 0;
+  unsigned long lockedAt = 0, lockedFor = 0, nextLockMs = SETUP_LOCK_MS;
+  // The hotspot after setup closed with a network from it (1.0.2): nullptr none; since when, and
+  // whether the page has heard the board online.
+  SetupPortal *lingering = nullptr;
+  unsigned long lingerAt = 0;
+  bool lingerOnline = false;
   // Wi-Fi recovery (Library v1): since when the Wi-Fi itself is down (0: up), the setup windows
   // in a row that closed without a new network, the Wi-Fi a saved one replaces (the sketch's or
   // the saved connection's), and the setup times the sketch chose before begin().
@@ -351,6 +423,14 @@ struct State {
   // secret and its rotation ID, whether the next one failed on this connection, whether the
   // connection in progress uses it.
   String rotateTopic;
+  // A Wi-Fi change from IoTAPS (1.0.2, WifiChange.h): its topic ("": none taken), the one on
+  // trial, whether the board left IoTAPS for it yet, when it joined it, whether it goes back and
+  // why, and the last one taken (QoS 1 may bring one twice).
+  String wifiTopic;
+  WifiChangeOrder change;
+  String changePassword, changeReason, lastChangeId;
+  bool changeOn = false, changeLeft = false, changeReverting = false;
+  unsigned long changeAt = 0;
   String rotFrom, rotPending, rotId;
   bool rotPendingFailed = false;
   bool rotUsingPending = false;
@@ -375,6 +455,81 @@ struct State {
   // watchdog has spoken for the stall in progress.
   volatile unsigned long netBeatAt = 0;
   volatile bool inOta = false;
+  // The link the network reports down while connected (1.0.2): since when (0: up), and when it
+  // was last asked.
+  unsigned long linkDownSince = 0;
+  unsigned long linkCheckedAt = 0;
+  // TLS handshakes that failed for want of memory since the last connection (1.0.2).
+  uint8_t tlsMemoryFailures = 0;
+  // IoTAPS.delay() and the run() gap (1.0.2): inside a network step (a hook may wait), when
+  // run() last served the network, and whether a long gap was said.
+  bool inNetworkStep = false;
+  unsigned long lastRunAt = 0;
+  bool runGapSaid = false;
+  // The breadcrumb (ResetRecord.h, 1.0.2): this boot's, whether the board keeps one, when it was
+  // last written, and when the sketch last called IoTAPS.run() (written by the sketch, read by
+  // the network's side, which alone writes the record).
+  ResetRecord record = {};
+  bool recordKept = false;
+  unsigned long recordSavedAt = 0;
+  volatile unsigned long runAtMs = 0;
+  // The last restart, from the record the previous run left (lastResetKnown: it was valid).
+  bool lastResetKnown = false;
+  uint8_t lastResetStep = STEP_NONE, lastResetPlanned = PLANNED_NONE;
+  unsigned long lastResetUptimeS = 0, lastResetHeap = 0;
+  unsigned long lastResetRunS = 0;  // how long the last run had been up since IoTAPS.begin()
+  // Resets by kind since the store was made (its stats), sent with the board metrics.
+  unsigned long resetsWatchdog = 0, resetsPanic = 0, resetsBrownout = 0;
+  // Crash restarts in a row before this start, each within CRASH_WINDOW_S of starting (1.0.2);
+  // 0 again once this run passed it (startSettled).
+  unsigned long crashLoop = 0;
+  bool startSettled = false;
+  // A new firmware on trial (1.0.2): until it reached IoTAPS, with its version and the time the
+  // network was up (the trial's clock). Then on probation until it ran CRASH_WINDOW_S once: a
+  // crash loop before that goes back (crashedUpdate: found at this start).
+  bool onTrial = false;
+  String trialVersion;
+  unsigned long trialNetMs = 0, trialTickAt = 0;
+  bool probation = false;
+  bool crashedUpdate = false;
+  String crashedId, crashedVersion;
+  // Memory below the floor (1.0.2): since when (0: not below), whether it was above earlier in
+  // this run (only a fall shows a leak a restart heals), when it was last checked, and what was said.
+  unsigned long lowMemorySince = 0, memoryCheckedAt = 0;
+  bool memoryWasFine = false, lowMemorySaid = false;
+  // The Wi-Fi's transmit power step after brownouts (0: the driver's own), whether the network
+  // took it, and whether this start lowered it (1.0.2).
+  uint8_t txStep = 0;
+  bool txLimited = false, txLowered = false;
+  bool txRestored = false;  // full power again from IoTAPS (P::WIFI_POWER_KEY) in this run
+  // What the board trusts the broker with (Trust.h, 1.0.2); nullptr: not trusted yet.
+  const char *trustKind = nullptr;
+  // A trust bundle from IoTAPS (1.0.2). `trustUpdates`: this board takes them (the
+  // platform's keys, an ESP32 TLS, a store that keeps one); `trustRefused`: the broker refused
+  // P::TRUST_TOPIC (until the next start). The bundle kept (version 0: none), whether it is what
+  // the TLS uses now, and certificate failures in a row with the trust in use (3 change to the
+  // other one).
+  bool trustUpdates = false, trustRefused = false;
+  long bundleVersion = 0;
+  char bundleExpires[11] = {0};
+  String bundlePem;
+  bool bundleInUse = false;
+  uint8_t trustCertFailures = 0;
+  // The bundle being received in this session (its manifest's figures), its PEM so far, which
+  // slices came (bit i: slice i + 1), and whether its slices are subscribed. A manifest refused
+  // once is not looked at again in this run.
+  long pendingVersion = 0;
+  size_t pendingSize = 0;
+  uint8_t pendingParts = 0;
+  char pendingSha[65] = {0};
+  char pendingExpires[11] = {0};
+  char *trustBuffer = nullptr;
+  uint8_t trustGot = 0;
+  bool trustPartsWanted = false, trustPartsSubscribed = false;
+  long trustRefusedVersion = 0;
+  // The hardware watchdog watches the network's side (1.0.2); a stuck network task already said.
+  bool watching = false;
+  bool stuckRestartDue = false;
   bool stuckSaid = false;
   // Groups (beginGroup/endGroup, Library v1): the one the sketch is writing, and the ones waiting
   // to go as "<epoch ms> <metrics JSON>" (shared, under the lock).
@@ -397,6 +552,7 @@ struct State {
   bool ledPwm = false;
   unsigned long ledAt = 0;
   long ledShown = -1;  // the last colour and level written, so a pin is only written on change
+  unsigned long identifyAt = 0, identifyFor = 0;  // Identify (1.0.2): the LED flashes white meanwhile
   int button = -1;
   bool buttonSeenUp = false, buttonDown = false, buttonRaw = false, buttonWarned = false, buttonCancelled = false;
   unsigned long buttonRawAt = 0, buttonDownAt = 0;
@@ -421,10 +577,21 @@ struct State {
     delete[] remembered;
     delete mqtt;
     delete multi;
+    free(trustBuffer);
   }
 };
 
 State *theState = nullptr;  // `state` is IoTAPSClass::state()
+
+// Trust bundles from IoTAPS (1.0.2): only the ESP32's TLS takes them (Network::trustUpdates), and
+// only a build with the platform's keys, which check them; elsewhere none of this is linked.
+#if defined(IOTAPS_HOST_TEST)
+const bool TAKES_TRUST_BUNDLES = true;  // the tests give the keys at run time
+#elif defined(ESP32)
+const bool TAKES_TRUST_BUNDLES = SIGNING_KEYS_COMPILED_IN;
+#else
+const bool TAKES_TRUST_BUNDLES = false;
+#endif
 
 State &S() {
   if (theState == nullptr) theState = new State();
@@ -541,9 +708,15 @@ void sayText(uint8_t level, const char *format, ...) {
 #else
 #define TEXT(text) text
 #endif
+void markStep(uint8_t step);
 bool publishMessage(const char *topic, const char *payload, size_t length, bool retained, int qos) {
+  State &s = S();
   if (defines.dump != nullptr) defines.dump(">", topic, payload, length);
-  return S().mqtt->publish(topic, payload, length, retained, qos);
+  if (qos == 0 || !s.linked) return s.mqtt->publish(topic, payload, length, retained, qos);
+  markStep(STEP_PUBLISH);  // waits for the broker's acknowledgement (1.0.2)
+  bool sent = s.mqtt->publish(topic, payload, length, retained, qos);
+  markStep(STEP_ONLINE);
+  return sent;
 }
 
 // Online: up to 20 waiting lines in one QoS 0 message, at most 20 lines a second.
@@ -604,10 +777,270 @@ bool hasText(const char *value) { return value != nullptr && value[0] != '\0'; }
 // The sketch carries its connection: a device ID or explicit broker credentials.
 bool compiledIn() { return hasText(S().cfg.deviceId) || hasText(S().cfg.clientId); }
 
-void restartNow() {
+// -- The breadcrumb (1.0.2) ---------------------------------------------------------------------
+// Only the network's side writes it: at each step, and once a second (uptime, heap).
+
+void saveRecord() {
+  State &s = S();
+  if (!s.recordKept) return;
+  unsigned long now = millis();
+  s.record.uptimeS = now / 1000;
+  unsigned long ranAt = s.runAtMs;
+  s.record.runAtS = ranAt == 0 ? 0 : (ranAt / 1000 > 0 ? ranAt / 1000 : 1);
+  long heap = s.plat->freeHeap(), block = s.plat->largestBlock();
+  s.record.freeHeap = heap > 0 ? (uint32_t)heap : 0;
+  s.record.largestBlock = block > 0 ? (uint32_t)block : 0;
+  s.record.background = s.background ? 1 : 0;
+  resetSeal(s.record);
+  s.plat->saveResetRecord(s.record);
+  s.recordSavedAt = now;
+}
+
+// The network's side is alive (1.0.2): from every network turn, every step, between the
+// subscriptions and in an update's download, so no wait between two comes near the watchdog.
+void petWatchdog() {
+  State &s = S();
+  if (s.watching) s.plat->feedWatchdog();
+}
+
+void markStep(uint8_t step) {
+  State &s = S();
+  petWatchdog();
+  if (s.record.step == step) return;
+  s.record.step = step;
+  saveRecord();
+}
+
+void tickRecord() {
+  State &s = S();
+  if (s.recordKept && millis() - s.recordSavedAt >= 1000) saveRecord();
+}
+
+// The chip's reason for its last start, in the words the platforms use (Esp.cpp, Pico.cpp,
+// ArduinoWifi.cpp): a watchdog, a crash, or the power.
+enum ResetKind : uint8_t { RESET_OTHER, RESET_WATCHDOG, RESET_PANIC, RESET_BROWNOUT };
+ResetKind resetKind(const String &reason) {
+  String text = reason;
+  text.toLowerCase();
+  if (text.indexOf("watchdog") >= 0 || text.indexOf("wdt") >= 0) return RESET_WATCHDOG;
+  if (text.indexOf("exception") >= 0 || text.indexOf("panic") >= 0 || text.indexOf("lockup") >= 0) return RESET_PANIC;
+  if (text.indexOf("brownout") >= 0 || text.indexOf("glitch") >= 0) return RESET_BROWNOUT;
+  return RESET_OTHER;
+}
+
+// At begin(): what the previous run left (a power cut leaves nothing valid), then a fresh record.
+void readLastReset() {
+  State &s = S();
+  s.recordKept = s.plat->keepsResetRecord();
+  if (!s.recordKept) return;
+  ResetRecord last;
+  memset(&last, 0, sizeof(last));
+  s.plat->loadResetRecord(last);
+  if (!resetValid(last)) return;
+  s.lastResetKnown = true;
+  s.lastResetStep = resetCulprit(last);
+  s.lastResetPlanned = last.planned;
+  s.lastResetUptimeS = last.uptimeS;
+  s.lastResetHeap = last.freeHeap;
+  s.lastResetRunS = last.uptimeS >= last.begunAtS ? last.uptimeS - last.begunAtS : 0;
+}
+
+void startRecord() {
+  State &s = S();
+  if (!s.recordKept) return;
+  memset(&s.record, 0, sizeof(s.record));
+  s.record.step = STEP_START;
+  s.record.begunAtS = millis() / 1000;
+  saveRecord();
+}
+
+// Before the library restarts the board: `planned` says why in the breadcrumb, so the next start
+// knows the library asked for it, and the serial port is emptied (1.0.2).
+void beforeRestart(uint8_t planned) {
+  State &s = S();
+  if (s.recordKept) {
+    s.record.planned = planned;
+    saveRecord();
+  }
   Serial.flush();
   delay(200);
+}
+
+void restartNow(uint8_t planned) {
+  beforeRestart(planned);
   S().plat->restart();
+}
+
+// The store's counters (Store::loadStats), as JSON.
+bool readStats(JsonDocument &stats) {
+  State &s = S();
+  String json;
+  if (!s.storeReady || !s.store->loadStats(json)) return false;
+  return deserializeJson(stats, json.c_str(), json.length()) == DeserializationError::Ok;
+}
+
+bool writeStats(const JsonDocument &stats) {
+  State &s = S();
+  if (!s.storeReady) return false;
+  String json;
+  serializeJson(stats, json);
+  return s.store->saveStats(json);
+}
+
+// Brownout restarts in a row, each within CRASH_WINDOW_S of starting (or of unknown length: a
+// brownout may clear RTC memory), lower the Wi-Fi's transmit power one step (1.0.2). The step is
+// kept in the store and given to the network, which applies it from its next join.
+void countBrownouts(JsonDocument &stats, ResetKind kind) {
+  State &s = S();
+  bool soon = !s.lastResetKnown || s.lastResetRunS < CRASH_WINDOW_S;
+  unsigned long brownouts = s.lastResetPlanned == PLANNED_NONE && kind == RESET_BROWNOUT && soon
+                                ? (stats["brownouts"] | 0UL) + 1
+                                : 0;
+  uint8_t step = stats["tx_step"] | 0;
+  if (step > TX_STEPS) step = TX_STEPS;
+  if (brownouts >= BROWNOUTS_TO_LOWER && step < TX_STEPS && s.net->limitTxPower(TX_STEPS_DBM[step])) {
+    step++;
+    brownouts = 0;
+    s.txLowered = true;
+    stats["tx_step"] = step;
+  }
+  if (brownouts > 0) {
+    stats["brownouts"] = brownouts;
+  } else {
+    stats.remove("brownouts");
+  }
+  s.txStep = step;
+  s.txLimited = step > 0 && s.net->limitTxPower(TX_STEPS_DBM[step - 1]);
+}
+
+// What the board trusts the broker with (1.0.2, Trust.h): what the network made of the roots, or
+// the roots as given. Said once on Serial, and sent as tls_trust and tls_trust_expires.
+void sayTrust() {
+  State &s = S();
+  if (TAKES_TRUST_BUNDLES && s.bundleInUse) {
+    s.trustKind = TRUST_BUNDLE;
+    say("TLS trust: bundle %ld from IoTAPS, valid until %s\n", s.bundleVersion, s.bundleExpires);
+    return;
+  }
+  const char *kind = s.net->trustKind();
+  s.trustKind = kind != nullptr ? kind : trustKindOf(s.conn.caPem.c_str());
+  if (strcmp(s.trustKind, TRUST_LE_YR) == 0) {
+    say("TLS trust: Let's Encrypt YR1, YR2 and YR3, valid until 2028-09-02\n");
+  } else if (strcmp(s.trustKind, TRUST_ISRG) == 0) {
+    say("TLS trust: ISRG Root X1 and X2, valid until 2035-06-04\n");
+  } else {
+    say("TLS trust: the root certificates given\n");
+  }
+  if (s.cfg.tlsTrust == IOTAPS_TRUST_ROOTS && strcmp(s.trustKind, TRUST_ISRG) != 0) {
+    sayWarn("tlsTrust = IOTAPS_TRUST_ROOTS needs ISRG Root X1 in the roots (rootCa, or set the board up over USB)\n");
+  }
+}
+
+// The console's "Restore full power" (1.0.2, P::WIFI_POWER_KEY): someone fixed the supply. The step
+// and the brownout count are forgotten, the Wi-Fi sends at full power from now on, and
+// wifi_tx_power says 0 until the next start. Brownouts in a row lower it again.
+void restoreTxPower() {
+  State &s = S();
+  if (s.txStep == 0) return;
+  JsonDocument stats;
+  readStats(stats);
+  stats.remove("tx_step");
+  stats.remove("brownouts");
+  writeStats(stats);
+  s.txStep = 0;
+  s.txLimited = false;
+  s.txRestored = s.net->limitTxPower(FULL_TX_DBM);
+  say("The Wi-Fi sends at full power again (asked from IoTAPS)\n");
+  Guard guard;
+  s.attributesDue = true;
+}
+
+// At begin(), in the store's counters: one more boot, the unplanned restarts by kind, and the
+// crash loop (1.0.2): the last run ended in a watchdog or a crash within CRASH_WINDOW_S of
+// starting (the breadcrumb says when; a power cut leaves none, and ends the loop). An update on
+// probation that crash-loops is found here (crashedUpdate), once.
+void countStart() {
+  State &s = S();
+  if (!s.storeReady) return;
+  JsonDocument stats;
+  readStats(stats);
+  s.bootCount = (stats["boots"] | 0UL) + 1;
+  stats["boots"] = s.bootCount;
+  ResetKind kind = resetKind(s.plat->resetReason());
+  const char *counter = nullptr;
+  if (s.lastResetPlanned != PLANNED_NONE) {
+    counter = "resets_planned";
+  } else {
+    switch (kind) {
+      case RESET_WATCHDOG: counter = "resets_watchdog"; break;
+      case RESET_PANIC: counter = "resets_panic"; break;
+      case RESET_BROWNOUT: counter = "resets_brownout"; break;
+      default: break;
+    }
+  }
+  if (counter != nullptr) stats[counter] = (stats[counter] | 0UL) + 1;
+  s.resetsWatchdog = stats["resets_watchdog"] | 0UL;
+  s.resetsPanic = stats["resets_panic"] | 0UL;
+  s.resetsBrownout = stats["resets_brownout"] | 0UL;
+  bool crashed = s.lastResetKnown && s.lastResetPlanned == PLANNED_NONE && s.lastResetRunS < CRASH_WINDOW_S &&
+                 (kind == RESET_WATCHDOG || kind == RESET_PANIC);
+  s.crashLoop = crashed ? (stats["crash_loop"] | 0UL) + 1 : 0;
+  if (s.crashLoop > 0) {
+    stats["crash_loop"] = s.crashLoop;
+  } else {
+    stats.remove("crash_loop");
+  }
+  countBrownouts(stats, kind);
+  JsonObjectConst probation = stats["probation"].as<JsonObjectConst>();
+  s.probation = !probation.isNull();
+  String image = s.updater != nullptr ? s.updater->imageId() : String();
+  if (s.probation && image.length() > 0 && image != (probation["image"] | "")) {
+    // Another image runs now (a USB upload, another updater): the probation was the last one's.
+    s.probation = false;
+    stats.remove("probation");
+  }
+  if (s.probation && s.crashLoop >= CRASH_LOOP) {
+    s.crashedUpdate = true;
+    s.crashedId = probation["id"] | "";
+    s.crashedVersion = probation["version"] | "";
+    s.probation = false;
+    stats.remove("probation");  // one try: a board that cannot go back reports the loop
+  }
+  if (!writeStats(stats)) s.bootCount = 0;
+}
+
+// What the outcome of an update calls the new firmware: its version, or "the new firmware".
+String newFirmware(const String &version) {
+  return version.length() > 0 ? version : String(IOTAPS_FLASH_TEXT("the new firmware"));
+}
+// The outcome the previous firmware reports after going back (1.0.2): "failed: rolled back: <why>".
+String rolledBackOutcome(const String &why) {
+  String outcome = IOTAPS_FLASH_TEXT("failed: rolled back: ");
+  outcome += why;
+  return outcome;
+}
+
+// An update that crash-loops before it ran CRASH_WINDOW_S once (1.0.2): back to the previous
+// firmware where the board can (ESP32), which reports why; elsewhere the loop is only reported
+// (crash_loop).
+void leaveCrashedUpdate() {
+  State &s = S();
+  if (!s.crashedUpdate || s.updater == nullptr) return;
+  String why = newFirmware(s.crashedVersion);
+  why += IOTAPS_FLASH_TEXT(" crashed ");
+  why += String(s.crashLoop);
+  why += IOTAPS_FLASH_TEXT(" times in a row within ");
+  why += String(CRASH_WINDOW_S / 60);
+  why += IOTAPS_FLASH_TEXT(" min of starting");
+  sayWarn("%s: going back to the previous firmware\n", why.c_str());
+  s.store->saveOtaOutcome(s.crashedId, rolledBackOutcome(why));
+  beforeRestart(PLANNED_ROLLBACK);
+  if (s.updater->rollBack()) return;  // restarts into the previous firmware: not reached on a board
+  String id, status;
+  s.store->takeOtaOutcome(id, status);
+  sayWarn("This board cannot go back to the previous firmware: the crash loop is reported (crash_loop)\n");
+  s.record.planned = PLANNED_NONE;
+  saveRecord();
 }
 
 // -- The clock ----------------------------------------------------------------------------
@@ -634,25 +1067,30 @@ void setCurrentTime(time_t value) {
 
 // -- Status messages ---------------------------------------------------------------------
 
+void dropTrustPending();
 void nextSession() {
   State &s = S();
   s.connectCount++;
   snprintf(s.session, sizeof(s.session), "%s-%lu", s.bootId, s.connectCount);
+  // A bundle half received in the last session starts again from its retained manifest.
+  s.trustPartsSubscribed = false;
+  if (TAKES_TRUST_BUNDLES && (s.trustBuffer != nullptr || s.trustPartsWanted)) dropTrustPending();
 }
 
-bool publishStatus(bool online, int qos) {
+bool publishStatus(bool online, int qos, const char *reason = nullptr) {
   State &s = S();
   char status[P::STATUS_BUFFER];
-  P::statusPayload(status, sizeof(status), online, s.session, s.heartbeatSeconds);
+  P::statusPayload(status, sizeof(status), online, s.session, s.heartbeatSeconds, reason);
   return publishMessage(s.statusTopic.c_str(), status, strlen(status), false, qos);
 }
 
 // The broker sends no will after a clean DISCONNECT, so every clean disconnect (an update,
-// the console's hold, a restart) says "offline" for this session first.
-void disconnectCleanly() {
+// the console's hold, a restart) says "offline" for this session first, and why (1.0.2: the
+// console shows "Restarting" or "Updating", and offline alerts wait; P::REASON_*).
+void disconnectCleanly(const char *reason) {
   State &s = S();
   if (s.mqtt == nullptr || !s.mqtt->connected()) return;
-  publishStatus(false, 1);
+  publishStatus(false, 1, reason);
   s.mqtt->disconnect();
 }
 
@@ -686,10 +1124,19 @@ String features() {
   if (s.net != nullptr && s.net->needsSsid() && s.storeReady && (s.plat->setupPortal() != nullptr || s.console != nullptr)) {
     out += out.length() > 0 ? ",wifi-setup" : "wifi-setup";  // Wi-Fi set up without code
   }
+  if (s.net != nullptr && s.net->needsSsid() && s.storeReady && s.plat->setupPortal() != nullptr) {
+    // 1.0.2: the hotspot page itself (<IoTAPSWifiSetup.h>), WPA2 with the password the Connect tab
+    // shows; wifi-setup alone also means setup over USB.
+    out += out.length() > 0 ? ",softap-setup" : "softap-setup";
+  }
   if (s.net != nullptr && s.net->needsSsid() && s.storeReady && s.plat->bleSetupPortal() != nullptr) {
     out += out.length() > 0 ? ",ble-setup" : "ble-setup";  // ... and over Bluetooth LE
   }
   if (rotates()) out += out.length() > 0 ? ",rotate" : "rotate";  // takes a new secret without flashing
+  if (s.wifiTopic.length() > 0) out += out.length() > 0 ? ",wifi-remote" : "wifi-remote";  // 1.0.2: Wi-Fi changes from IoTAPS
+  if (TAKES_TRUST_BUNDLES && s.trustUpdates && !s.trustRefused) {
+    out += out.length() > 0 ? ",trust-update" : "trust-update";  // 1.0.2: takes trust bundles
+  }
   return out;
 }
 
@@ -700,82 +1147,204 @@ bool needsWifi() {
   return s.net != nullptr && s.net->needsSsid() && s.conn.wifiSsid.length() == 0;
 }
 
-// The code the setup page asks for: from the secret, so IoTAPS shows the same on the Connect tab.
+// The code the setup page asks for: from the secret, so IoTAPS shows the same on the Connect tab
+// (SetupCode.h).
 String setupCode() {
-  State &s = S();
-  String text = String("iotaps-setup:") + s.conn.password;
-  uint32_t hash = 2166136261u;
-  for (unsigned i = 0; i < text.length(); i++) hash = (hash ^ (uint8_t)text[i]) * 16777619u;
-  char out[8];
-  snprintf(out, sizeof(out), "%06lu", (unsigned long)(hash % 1000000UL));
+  char out[SETUP_CODE_LENGTH + 1];
+  setupCodeOf(S().conn.password.c_str(), out);
   return out;
+}
+
+// Whether a code typed on the hotspot's page or sent over Bluetooth opens setup (1.0.2): this
+// board's, for the secret it uses or for the one IoTAPS is rotating it to (IoTAPS may show that
+// one already), compared in constant time and both always, so the time says neither which nor how
+// close.
+bool setupCodeAccepted(const String &code) {
+  State &s = S();
+  char expected[SETUP_CODE_LENGTH + 1];
+  setupCodeOf(s.conn.password.c_str(), expected);
+  bool accepted = sameSetupCode(code.c_str(), expected);
+  if (s.rotPending.length() > 0) {
+    setupCodeOf(s.rotPending.c_str(), expected);
+    accepted = sameSetupCode(code.c_str(), expected) || accepted;
+  }
+  return accepted;
 }
 
 String fingerprint(const String &secret);
 
-// A saved network records the Wi-Fi it replaced ("over"): it is used while the board still
-// starts with that Wi-Fi (the sketch's, or the saved connection's), so a network sent from a
-// phone or over USB wins over the sketch's own, and flashing a different Wi-Fi wins over it.
-String wifiFingerprint(const String &ssid, const String &password) { return fingerprint(ssid + "\n" + password); }
+// The saved networks record the sketch's Wi-Fi they were made over ("over"): they are used while
+// the board still starts with that Wi-Fi (the sketch's, or the saved connection's), so a network
+// sent from a phone or over USB goes before the sketch's own, and flashing a different Wi-Fi starts
+// over. With one network this is 1.0.1's fingerprint, so its saved network stays after an update.
+String sketchWifiFingerprint() {
+  State &s = S();
+  String text;
+  for (uint8_t i = 0; i < s.sketchWifiCount; i++) {
+    if (i > 0) text += '\n';
+    text += s.sketchWifi[i].ssid + "\n" + s.sketchWifi[i].password;
+  }
+  return fingerprint(text);
+}
+
+// The networks to try again: saved first, then the sketch's; several go to the chooser (1.0.2).
+// The network in use stays the one named while it is still among them.
+void refreshWifiList() {
+  State &s = S();
+  if (s.net == nullptr || !s.net->needsSsid()) return;
+  wifiCandidates(s.savedWifi, s.sketchWifi, s.sketchWifiCount, s.wifiList);
+  // Not where several kinds of network take turns (MultiNetwork): its own failover runs those.
+  s.wifiChoosing = s.wifiList.count > 1 && !(s.multi != nullptr && s.net == s.multi);
+  int8_t at = s.wifiList.find(s.conn.wifiSsid);
+  if (at < 0) at = s.wifiList.count > 0 ? 0 : -1;
+  s.conn.wifiSsid = at >= 0 ? s.wifiList.at[at]->ssid : String();
+  s.conn.wifiPassword = at >= 0 ? s.wifiList.at[at]->password : String();
+}
 
 void loadSavedWifi() {
   State &s = S();
+  if (s.wifiLoaded) return;
+  s.wifiLoaded = true;
   s.baseSsid = s.conn.wifiSsid;
   s.basePassword = s.conn.wifiPassword;
-  if (!s.storeReady || s.net == nullptr || !s.net->needsSsid()) return;
+  if (s.net == nullptr || !s.net->needsSsid()) return;
+  // The sketch's networks: begin()'s (or the saved connection's), then addWifi()'s, each name once.
+  s.sketchWifiCount = 0;
+  if (s.baseSsid.length() > 0) s.sketchWifi[s.sketchWifiCount++] = {s.baseSsid, s.basePassword};
+  for (uint8_t i = 0; i < s.addedWifiCount && s.sketchWifiCount < WIFI_SKETCH_MAX; i++) {
+    if (s.addedWifi[i].ssid != s.baseSsid) s.sketchWifi[s.sketchWifiCount++] = s.addedWifi[i];
+  }
   String json;
   JsonDocument doc;
-  if (!s.store->loadWifi(json) || deserializeJson(doc, json.c_str(), json.length()) != DeserializationError::Ok) return;
-  const char *ssid = doc["ssid"] | "";
-  bool forgotten = doc["forgotten"] | false;
-  if (ssid[0] == '\0' && !forgotten) return;
-  if (s.baseSsid.length() > 0 && wifiFingerprint(s.baseSsid, s.basePassword) != (doc["over"] | "")) return;
-  if (forgotten) {
-    // The setup button or forget-wifi set this Wi-Fi aside: setup opens, until another is flashed.
-    s.conn.wifiSsid = "";
-    s.conn.wifiPassword = "";
-    return;
+  WifiList record;
+  if (s.storeReady && s.store->loadWifi(json) && deserializeJson(doc, json.c_str(), json.length()) == DeserializationError::Ok &&
+      record.read(doc.as<JsonVariantConst>()) && (s.sketchWifiCount == 0 || record.over == sketchWifiFingerprint())) {
+    s.savedWifi = record;
   }
-  s.conn.wifiSsid = ssid;
-  s.conn.wifiPassword = doc["password"] | "";
-  s.wifiSaved = true;
+  s.conn.wifiSsid = "";  // the first network to try
+  refreshWifiList();
 }
 
-bool saveWifi(const String &ssid, const String &password) {
+// The saved networks into the store; the record goes when there is nothing to keep.
+bool saveSavedWifi() {
   State &s = S();
   if (!s.storeReady) return false;
-  if (ssid.length() == 0) return s.store->saveWifi("");
+  s.savedWifi.over = s.sketchWifiCount > 0 ? sketchWifiFingerprint() : String();
   JsonDocument doc;
-  doc["ssid"] = ssid;
-  doc["password"] = password;
-  if (s.baseSsid.length() > 0) doc["over"] = wifiFingerprint(s.baseSsid, s.basePassword);
   String json;
-  serializeJson(doc, json);
+  if (s.savedWifi.write(doc)) serializeJson(doc, json);
   return s.store->saveWifi(json);
 }
 
-void startNetwork() {
+// A network from Wi-Fi setup (the page, Bluetooth, USB) goes first among the saved ones (1.0.2:
+// at most WIFI_SAVED_MAX, the oldest goes); "" forgets them all (the console's connection brings
+// its own Wi-Fi).
+bool saveWifi(const String &ssid, const String &password) {
   State &s = S();
-  s.net->configure(s.conn.wifiSsid.c_str(), s.conn.wifiPassword.c_str());
+  if (!s.storeReady) return false;
+  loadSavedWifi();
+  if (ssid.length() == 0) {
+    s.savedWifi.clear();
+    s.savedWifi.aside = false;
+  } else if (!s.savedWifi.add(ssid, password)) {
+    return false;
+  }
+  bool saved = saveSavedWifi();
+  refreshWifiList();
+  return saved;
+}
+
+void joinNetwork(const String &ssid, const String &password) {
+  State &s = S();
+  s.net->configure(ssid.c_str(), password.c_str());
   s.net->setTimeouts(s.cfg.tcpTimeoutMs, s.cfg.tlsHandshakeSeconds);
   s.net->begin();
 }
 
+// One network is joined as before; several go to the chooser, which starts with the one the
+// board last reached IoTAPS over (at the next step).
+void startNetwork() {
+  State &s = S();
+  if (s.wifiChoosing) {
+    s.wifiChooser.restart();
+    return;
+  }
+  joinNetwork(s.conn.wifiSsid, s.conn.wifiPassword);
+}
+
+// The board's network as the chooser drives it; no scans while setup is open (its page and
+// Bluetooth scan for their lists).
+class ChooserRadio : public WifiRadio {
+ public:
+  void join(const WifiNetwork &network) override {
+    say("\nWi-Fi: trying \"%s\"", network.ssid.c_str());
+    joinNetwork(network.ssid, network.password);
+  }
+  bool up(unsigned long now) override { return S().net->step(now); }
+  JoinProblem problem(bool &settled) override { return S().net->joinProblem(settled); }
+  void idle() override { S().net->reset(); }
+  ScanDriver *scanner() override { return S().inSetup ? nullptr : S().net->scanner(); }
+  void scanned(uint8_t inReach, uint8_t count) override {
+    say("\nWi-Fi: %u of the %u networks in reach", (unsigned)inReach, (unsigned)count);
+  }
+};
+
+// The network's step: with several Wi-Fi networks, the chooser's (1.0.2).
+bool wifiStep(unsigned long now) {
+  State &s = S();
+  if (!s.wifiChoosing) return s.net->step(now);
+  ChooserRadio radio;
+  bool up = s.wifiChooser.step(radio, s.wifiList, now);
+  if (s.wifiChooser.takeJoined()) {
+    const WifiNetwork *network = s.wifiList.at[s.wifiChooser.current()];
+    s.conn.wifiSsid = network->ssid;
+    s.conn.wifiPassword = network->password;
+  }
+  return up;
+}
+
+// IoTAPS reached: the saved network in use goes first, for the next start (1.0.2).
+void noteWifiWorked() {
+  State &s = S();
+  if (!s.wifiChoosing || !s.savedWifi.promote(s.conn.wifiSsid)) return;
+  saveSavedWifi();
+  refreshWifiList();
+  s.wifiChooser.upOn(s.wifiList.find(s.conn.wifiSsid));
+}
+
+void endLinger();
+
 void startSetup() {
   State &s = S();
   if (s.inSetup) return;
+  endLinger();  // the same hotspot opens again
   s.inSetup = true;
   s.setupStartedAt = millis();
   s.portal = s.plat->setupPortal();
   String hotspot = String("IoTAPS-") + s.conn.username;
   if (hotspot.length() > 32) hotspot = hotspot.substring(0, 32);
-  if (s.portal != nullptr && !s.portal->begin(hotspot.c_str())) s.portal = nullptr;
+  // The hotspot's password comes from the secret IoTAPS shows codes for: the next one once the
+  // board holds it (IoTAPS switches to it as soon as the board confirmed), else its own (1.0.2).
+  char password[HOTSPOT_PASSWORD_LENGTH + 1];
+  hotspotPasswordOf(s.rotPending.length() > 0 ? s.rotPending.c_str() : s.conn.password.c_str(), password);
+  // The sealed Bluetooth session takes the setup key of either secret, as the codes are (1.0.2).
+  uint8_t key[SETUP_KEY_LENGTH], next[SETUP_KEY_LENGTH];
+  setupKeyOf(s.conn.password.c_str(), key);
+  bool rotating = s.rotPending.length() > 0;
+  if (rotating) setupKeyOf(s.rotPending.c_str(), next);
+  SetupInfo info = {hotspot.c_str(), s.conn.username.c_str(), s.conn.name.c_str(), s.plat->chip(), s.cfg.firmware, IOTAPS_VERSION, password,
+                    s.conn.wifiSsid.c_str(), s.led >= 0, key, rotating ? next : nullptr};
+  if (s.portal != nullptr && !s.portal->begin(info)) s.portal = nullptr;
   s.ble = s.plat->bleSetupPortal();
-  if (s.ble != nullptr && !s.ble->begin(hotspot.c_str())) s.ble = nullptr;
+  if (s.ble != nullptr && !s.ble->begin(info)) s.ble = nullptr;
+  volatile uint8_t *keys[2] = {key, next};  // the portals keep their own copies
+  for (volatile uint8_t *k : keys) {
+    for (size_t i = 0; i < SETUP_KEY_LENGTH; i++) k[i] = 0;
+  }
   if (s.portal != nullptr) {
-    say("\nWi-Fi setup: join the Wi-Fi \"%s\" and open http://192.168.4.1 (setup code %s), or send the Wi-Fi from "
-        "the device's Connect tab over USB\n",
-        hotspot.c_str(), setupCode().c_str());
+    say("\nWi-Fi setup: join the Wi-Fi \"%s\" (password %s): its page opens by itself, or open http://192.168.4.1 "
+        "(setup code %s); or send the Wi-Fi from the device's Connect tab over USB\n",
+        hotspot.c_str(), password, setupCode().c_str());
   } else if (s.ble == nullptr) {
     say("\nWi-Fi setup: send the Wi-Fi from the device's Connect tab over USB\n");
   }
@@ -785,13 +1354,219 @@ void startSetup() {
   }
 }
 
-void endSetup() {
+// `keepHotspot`: the hotspot stays a little for its page (endLinger closes it).
+void endSetup(bool keepHotspot = false) {
   State &s = S();
-  if (s.portal != nullptr) s.portal->end();
+  if (s.portal != nullptr && keepHotspot) {
+    s.lingering = s.portal;
+    s.lingerAt = millis();
+    s.lingerOnline = false;
+  } else if (s.portal != nullptr) {
+    s.portal->end();
+  }
   if (s.ble != nullptr) s.ble->end();  // frees the Bluetooth stack's memory
   s.portal = nullptr;
   s.ble = nullptr;
   s.inSetup = false;
+  // The next window starts over: no network on trial, no wrong codes counted, no lock (1.0.2).
+  s.tryFrom = nullptr;
+  s.trySsid = "";
+  s.tryPassword = "";
+  s.codeFailures = 0;
+  s.lockedAt = 0;
+  s.nextLockMs = SETUP_LOCK_MS;
+}
+
+SetupAnswer setupAnswer(SetupState state, const char *ssid = "", unsigned long waitS = 0, const char *ip = "") {
+  SetupAnswer answer;
+  answer.state = state;
+  answer.message = "";
+  answer.ssid = ssid;
+  answer.waitS = waitS;
+  answer.ip = ip;
+  return answer;
+}
+
+// The answer to a request from the page or Bluetooth (1.0.2): its state and what goes with it,
+// and a line for the person formatted like say() (on the ESP8266 the format stays in flash).
+// Not log text: a build without print still answers.
+void answerText(SetupPortal *to, SetupAnswer answer, const char *format, ...) {
+  char text[176];
+  va_list args;
+  va_start(args, format);
+#if defined(ESP8266)
+  vsnprintf_P(text, sizeof(text), format, args);
+#else
+  vsnprintf(text, sizeof(text), format, args);
+#endif
+  va_end(args);
+  answer.message = text;
+  to->answer(answer);
+}
+#if defined(ESP8266)
+#define answerSetup(to, answer, format, ...) answerText(to, answer, PSTR(format), ##__VA_ARGS__)
+#else
+#define answerSetup(to, answer, format, ...) answerText(to, answer, format, ##__VA_ARGS__)
+#endif
+
+// Whether wrong setup codes have locked setup (1.0.2); `waitS`: the seconds left.
+bool setupLocked(unsigned long now, unsigned long &waitS) {
+  State &s = S();
+  if (s.lockedAt == 0) return false;
+  unsigned long gone = now - s.lockedAt;
+  if (gone >= s.lockedFor) {
+    s.lockedAt = 0;
+    return false;
+  }
+  waitS = (s.lockedFor - gone + 999) / 1000;
+  return true;
+}
+
+void answerLocked(SetupPortal *to, unsigned long waitS) {
+  answerSetup(to, setupAnswer(SetupState::Locked, "", waitS), "Too many wrong setup codes: try again in %lu s.", waitS);
+}
+
+// A wrong setup code (1.0.2): the hotspot and Bluetooth count together, and a run of
+// SETUP_CODE_TRIES locks setup, each lock twice the last.
+void wrongSetupCode(SetupPortal *from, unsigned long now) {
+  State &s = S();
+  if (++s.codeFailures < SETUP_CODE_TRIES) {
+    answerSetup(from, setupAnswer(SetupState::WrongCode), "That setup code is not this board's.");
+    return;
+  }
+  s.codeFailures = 0;
+  s.lockedAt = stamp(now);
+  s.lockedFor = s.nextLockMs;
+  s.nextLockMs = s.nextLockMs >= SETUP_LOCK_MAX_MS / 2 ? SETUP_LOCK_MAX_MS : s.nextLockMs * 2;
+  sayWarn("Wi-Fi setup: %u wrong setup codes in a row, none checked for %lu s\n", (unsigned)SETUP_CODE_TRIES,
+          s.lockedFor / 1000);
+  answerLocked(from, s.lockedFor / 1000);
+}
+
+// The network becomes the board's: saved, and setup closed. `joined`: the board is on it already
+// (tried first); otherwise it joins it now.
+void keepSetupNetwork(SetupPortal *from, const String &ssid, const String &password, bool joined) {
+  State &s = S();
+  s.conn.wifiSsid = ssid;  // the network in use, first among the saved ones (1.0.2)
+  s.conn.wifiPassword = password;
+  saveWifi(ssid, password);
+  if (joined) {
+    String ip = s.net->ip();
+    answerSetup(from, setupAnswer(SetupState::Saved, ssid.c_str(), 0, ip.c_str()),
+                "Saved: the board joined \"%s\" and connects to IoTAPS now. You may close this page.", ssid.c_str());
+    say("\nWi-Fi \"%s\" joined and saved\n", ssid.c_str());
+    if (from == s.portal) say("The hotspot stays until the board reached IoTAPS, for its page\n");
+  } else {
+    answerSetup(from, setupAnswer(SetupState::Saved, ssid.c_str()), "Saved: the board joins \"%s\" now. You may close this page.",
+                ssid.c_str());
+    say("Wi-Fi \"%s\" saved\n", ssid.c_str());
+  }
+  endSetup(joined && from == s.portal);  // the page that sent it shows the board online
+  s.setupSkips = 0;
+  s.skipLimitSaid = false;
+  s.offlineSince = millis();
+  if (joined) {
+    s.wifiDownSince = 0;
+    if (s.wifiChoosing) s.wifiChooser.upOn(s.wifiList.find(ssid));  // on it already: the chooser goes on from there
+  } else {
+    s.wifiDownSince = stamp(millis());  // the new network gets setupAfterMs of its own
+    startNetwork();
+  }
+}
+
+// A request from the page or Bluetooth (1.0.2): no code is checked while wrong ones have locked
+// setup; with the right code the board joins the network while setup stays open, and keeps it
+// only once it is on it (tryStep). True when the request took the station.
+bool takeSetupRequest(SetupPortal *from, const String &ssid, const String &password, String &code) {
+  State &s = S();
+  unsigned long now = millis();
+  unsigned long waitS = 0;
+  code.trim();
+  if (setupLocked(now, waitS)) {
+    answerLocked(from, waitS);
+    return false;
+  }
+  if (ssid.length() == 0 || ssid.length() > 32 || password.length() > 64) {
+    answerSetup(from, setupAnswer(SetupState::Invalid), "Enter the network's name (and its password).");
+    return false;
+  }
+  if (!setupCodeAccepted(code)) {
+    wrongSetupCode(from, now);
+    return false;
+  }
+  s.codeFailures = 0;  // the person has the code: what went before were slips
+  s.nextLockMs = SETUP_LOCK_MS;
+  if (s.portal != nullptr && !s.portal->keepsStation()) {
+    keepSetupNetwork(from, ssid, password, false);  // the hotspot has the radio: kept untried, as before
+    return true;
+  }
+  s.tryFrom = from;
+  s.trySsid = ssid;
+  s.tryPassword = password;
+  s.tryStartedAt = now;
+  answerSetup(from, setupAnswer(SetupState::Connecting, ssid.c_str()), "Connecting to \"%s\"...", ssid.c_str());
+  say("\nWi-Fi setup: trying \"%s\"\n", ssid.c_str());
+  joinNetwork(ssid, password);
+  return true;
+}
+
+// The network on trial, a step at a time: kept once the board is on it; after the driver's last
+// word on it, or SETUP_TRY_MS without one, the phone hears why and the board goes back to the
+// Wi-Fi it had, setup still open (1.0.2).
+void tryStep() {
+  State &s = S();
+  unsigned long now = millis();
+  if (s.net->step(now)) {
+    String ssid = s.trySsid, password = s.tryPassword;
+    keepSetupNetwork(s.tryFrom, ssid, password, true);
+    return;
+  }
+  bool settled = false;
+  JoinProblem problem = s.net->joinProblem(settled);
+  if (now - s.tryStartedAt < SETUP_TRY_MS && !(settled && problem != JoinProblem::None)) return;
+  const char *ssid = s.trySsid.c_str();
+  if (problem == JoinProblem::WrongPassword) {
+    answerSetup(s.tryFrom, setupAnswer(SetupState::WrongPassword, ssid),
+                "Wrong password for \"%s\": nothing was saved. Check it and try again.", ssid);
+  } else if (problem == JoinProblem::NotFound) {
+    answerSetup(s.tryFrom, setupAnswer(SetupState::NotFound, ssid),
+                "The board cannot find \"%s\": nothing was saved. Check the name, and that the network is 2.4 GHz and in reach.",
+                ssid);
+  } else {
+    answerSetup(s.tryFrom, setupAnswer(SetupState::Timeout, ssid), "The board could not join \"%s\" in %lu s: nothing was saved. Try again.",
+                ssid, SETUP_TRY_MS / 1000);
+  }
+  String why = s.net->downReason();
+  sayWarn("Wi-Fi setup: \"%s\" not joined (%s), nothing saved\n", ssid, why.length() > 0 ? why.c_str() : "no answer");
+  s.tryFrom = nullptr;
+  s.trySsid = "";
+  s.tryPassword = "";
+  startNetwork();  // the Wi-Fi the board had, if any
+}
+
+void endLinger() {
+  State &s = S();
+  if (s.lingering == nullptr) return;
+  s.lingering->end();
+  s.lingering = nullptr;
+}
+
+// The hotspot after a network from its page was kept (1.0.2): its page shows "Reaching IoTAPS"
+// until the board is online, then says so; the hotspot goes SETUP_ONLINE_MS later, or after
+// SETUP_LINGER_MS without IoTAPS (the network is kept either way).
+void lingerStep() {
+  State &s = S();
+  if (s.lingering == nullptr) return;
+  s.lingering->serve();
+  unsigned long now = millis();
+  if (!s.lingerOnline && s.linked) {
+    s.lingerOnline = true;
+    s.lingerAt = now;
+    String ip = s.net->ip();
+    answerSetup(s.lingering, setupAnswer(SetupState::Online, s.conn.wifiSsid.c_str(), 0, ip.c_str()),
+                "Online: the board reached IoTAPS on \"%s\". You may close this page.", s.conn.wifiSsid.c_str());
+  }
+  if (now - s.lingerAt >= (s.lingerOnline ? SETUP_ONLINE_MS : SETUP_LINGER_MS)) endLinger();
 }
 
 // Wi-Fi recovery (Library v1): setup opens once the Wi-Fi itself has been down for setupAfterMs,
@@ -805,7 +1580,10 @@ bool setupDue(unsigned long now) {
   if (!s.net->needsSsid() || (s.multi != nullptr && s.net == s.multi) || !s.storeReady) return false;
   if (s.plat->setupPortal() == nullptr && s.plat->bleSetupPortal() == nullptr) return false;
   if (s.wifiDownSince == 0 || now - s.wifiDownSince < s.cfg.setupAfterMs) return false;
-  if (s.cfg.configSkipLimit > 0 && s.setupSkips >= s.cfg.configSkipLimit) {
+  // IOTAPS_SKIP_AUTO (the default, 1.0.2): a board that reached IoTAPS since it started has a
+  // working Wi-Fi that is only away (a router off): two windows, then it only retries.
+  uint8_t skipLimit = s.cfg.configSkipLimit == IOTAPS_SKIP_AUTO ? (s.links > 0 ? 2 : 0) : s.cfg.configSkipLimit;
+  if (skipLimit > 0 && s.setupSkips >= skipLimit) {
     if (!s.skipLimitSaid) {
       say("\nWi-Fi setup closed %u times without a new network: only retrying \"%s\" now (setConfigSkipLimit)\n",
           (unsigned)s.setupSkips, s.conn.wifiSsid.c_str());
@@ -816,10 +1594,19 @@ bool setupDue(unsigned long now) {
   return true;
 }
 
-// In setup, a step at a time: the page's answer; with Bluetooth alone the board's own Wi-Fi,
-// which closes setup when it is back; after configTimeoutMs back to the board's Wi-Fi.
+// In setup, a step at a time: the page's answer, or the network it sent on trial (1.0.2); with
+// the station free the board's own Wi-Fi, which closes setup when it is back; after
+// configTimeoutMs back to the board's Wi-Fi.
 void setupStep() {
   State &s = S();
+  if (s.tryFrom != nullptr) {
+    // One network at a time: the page and its status keep going out, a network sent meanwhile
+    // waits for the outcome (1.0.2).
+    if (s.portal != nullptr) s.portal->serve();
+    if (s.ble != nullptr) s.ble->serve();
+    tryStep();
+    return;
+  }
   String ssid, password, code;
   // The hotspot's page and Bluetooth take the same request, checked the same way.
   SetupPortal *from = nullptr;
@@ -828,32 +1615,14 @@ void setupStep() {
   } else if (s.ble != nullptr && s.ble->poll(ssid, password, code)) {
     from = s.ble;
   }
-  if (from != nullptr) {
-    code.trim();
-    if (ssid.length() == 0 || ssid.length() > 32 || password.length() > 64) {
-      from->answer(false, "Enter the network's name (and its password).");
-    } else if (code != setupCode()) {
-      from->answer(false, "That setup code is not this board's.");
-    } else {
-      from->answer(true, "Saved: the board connects to IoTAPS now. You may close this page.");
-      saveWifi(ssid, password);
-      s.conn.wifiSsid = ssid;
-      s.conn.wifiPassword = password;
-      s.wifiSaved = true;
-      say("Wi-Fi \"%s\" saved\n", ssid.c_str());
-      endSetup();
-      s.setupSkips = 0;
-      s.skipLimitSaid = false;
-      s.wifiDownSince = stamp(millis());  // the new network gets setupAfterMs of its own
-      s.offlineSince = millis();
-      startNetwork();
-      return;
-    }
-  }
-  // Bluetooth leaves the radio to the Wi-Fi: the board keeps trying its network meanwhile.
-  bool retrying = s.portal == nullptr && s.ble != nullptr && s.conn.wifiSsid.length() > 0;
-  if (retrying && s.net->step(millis())) {
-    say("\nWi-Fi \"%s\" is back: Bluetooth setup closed\n", s.conn.wifiSsid.c_str());
+  if (from != nullptr && takeSetupRequest(from, ssid, password, code)) return;
+  // The board keeps trying its own network meanwhile and closes setup when it is back: Bluetooth
+  // leaves the radio to the Wi-Fi, and the hotspot runs beside the station while no phone is on
+  // it (1.0.2; before, the hotspot had the radio for the whole window).
+  bool retrying = s.conn.wifiSsid.length() > 0 && (s.portal != nullptr || s.ble != nullptr) &&
+                  (s.portal == nullptr || s.portal->stationRetries());
+  if (retrying && wifiStep(millis())) {
+    say("\nWi-Fi \"%s\" is back: %s setup closed\n", s.conn.wifiSsid.c_str(), s.portal != nullptr ? "hotspot" : "Bluetooth");
     endSetup();
     s.setupSkips = 0;
     s.skipLimitSaid = false;
@@ -873,6 +1642,132 @@ void setupStep() {
 }
 
 
+// -- A Wi-Fi change from IoTAPS (1.0.2, WifiChange.h) ---------------------------------------
+
+// Where the board takes them: a device-ID login with Wi-Fi, a store and a cipher, not with
+// several kinds of network (MultiNetwork).
+bool takesWifiChanges();
+
+// How a change went, in the attribute wifi_change_ack (sent with the next values).
+void ackWifiChange(const String &id, const char *state, const String &ssid, const char *reason) {
+  State &s = S();
+  Guard guard;
+  JsonObject attributes = s.attributes.as<JsonObject>();
+  if (attributes.isNull()) attributes = s.attributes.to<JsonObject>();
+  JsonObject ack = attributes["wifi_change_ack"].to<JsonObject>();
+  ack["id"] = id;
+  ack["state"] = state;
+  ack["ssid"] = ssid;
+  if (reason != nullptr && reason[0] != '\0') ack["reason"] = reason;
+  s.attributesDue = true;
+}
+
+// {"schema_version":1,"id","op","ssid","password_sealed"} on .../wifi (network context). A
+// network to add or keep alone is tried first (wifiChangeStep); one to remove goes at once,
+// unless it is the one in use.
+void onWifiChange(const char *payload, size_t length) {
+  State &s = S();
+  JsonDocument doc;
+  WifiChangeOrder order;
+  if (deserializeJson(doc, payload, length) != DeserializationError::Ok || !readWifiChange(doc.as<JsonVariantConst>(), order)) return;
+  if (order.id == s.lastChangeId || (s.changeOn && order.id == s.change.id)) return;  // QoS 1 brought it again
+  if (s.changeOn) {
+    ackWifiChange(order.id, "refused", order.ssid, "busy");
+    return;
+  }
+  s.lastChangeId = order.id;
+  loadSavedWifi();
+  if (order.op == WifiChangeOp::Remove) {
+    const char *why = s.savedWifi.find(order.ssid) < 0 ? "not_saved" : order.ssid == s.conn.wifiSsid ? "in_use" : nullptr;
+    if (why != nullptr) {
+      ackWifiChange(order.id, "refused", order.ssid, why);
+      return;
+    }
+    s.savedWifi.remove(order.ssid);
+    saveSavedWifi();
+    refreshWifiList();
+    if (s.wifiChoosing) s.wifiChooser.upOn(s.wifiList.find(s.conn.wifiSsid));
+    say("IoTAPS removed the saved Wi-Fi \"%s\"\n", order.ssid.c_str());
+    ackWifiChange(order.id, "removed", order.ssid, nullptr);
+    return;
+  }
+  // The setup keys of the secret and, during a rotation, of the next one, as the setup codes.
+  uint8_t keys[2][SETUP_KEY_LENGTH];
+  uint8_t count = 0;
+  setupKeyOf(s.conn.password.c_str(), keys[count++]);
+  if (s.rotPending.length() > 0) setupKeyOf(s.rotPending.c_str(), keys[count++]);
+  String password;
+  bool opened = openWifiPassword(*s.plat->aead(), order, keys, count, password);
+  volatile uint8_t *bytes = &keys[0][0];
+  for (size_t i = 0; i < sizeof(keys); i++) bytes[i] = 0;
+  if (!opened) {
+    sayWarn("A Wi-Fi change from IoTAPS that this board cannot decrypt: refused\n");
+    ackWifiChange(order.id, "refused", order.ssid, "cannot_decrypt");
+    return;
+  }
+  s.change = order;
+  s.changePassword = password;
+  s.changeOn = true;
+  s.changeLeft = false;
+  s.changeReverting = false;
+  s.changeReason = "";
+  say("IoTAPS sent the Wi-Fi \"%s\": trying it, back to \"%s\" if IoTAPS is not reached over it in %lu s\n", order.ssid.c_str(),
+      s.conn.wifiSsid.c_str(), WIFI_CHANGE_TRIAL_MS / 1000);
+}
+
+// The change on trial, a step at a time: IoTAPS is left cleanly (it shows the board in Wi-Fi
+// setup, so offline alerts wait) and the network joined; IoTAPS reached over it keeps it
+// (wifiChangeLinked). Without IoTAPS in WIFI_CHANGE_TRIAL_MS, or once the driver's word on it
+// is final (a wrong password, not found), the board goes back to the network it had.
+void wifiChangeStep() {
+  State &s = S();
+  if (!s.changeOn || s.changeReverting) return;
+  unsigned long now = millis();
+  if (!s.changeLeft) {
+    disconnectCleanly(P::REASON_SETUP);
+    joinNetwork(s.change.ssid, s.changePassword);
+    s.changeLeft = true;
+    s.changeAt = now;
+    s.networkReported = false;
+    return;
+  }
+  bool settled = false;
+  JoinProblem problem = s.net->joinProblem(settled);
+  bool refused = settled && problem != JoinProblem::None && now - s.changeAt >= WifiChooser::MIN_TURN_MS;
+  if (!refused && now - s.changeAt < WIFI_CHANGE_TRIAL_MS) return;
+  s.changeReason = !refused                                  ? (s.networkReported ? "no_iotaps" : "timeout")
+                   : problem == JoinProblem::WrongPassword ? "wrong_password"
+                                                           : "not_found";
+  sayWarn("\nWi-Fi \"%s\" from IoTAPS not kept (%s): back to \"%s\"\n", s.change.ssid.c_str(), s.changeReason.c_str(),
+          s.conn.wifiSsid.c_str());
+  s.changeReverting = true;
+  s.networkReported = false;
+  startNetwork();
+}
+
+// IoTAPS reached: over the network on trial it is the board's now (first among the saved ones;
+// alone for "replace", the sketch's set aside), or back over the one it had; IoTAPS hears which.
+void wifiChangeLinked() {
+  State &s = S();
+  if (!s.changeOn) return;
+  if (s.changeReverting) {
+    ackWifiChange(s.change.id, "reverted", s.change.ssid, s.changeReason.c_str());
+  } else {
+    if (s.change.op == WifiChangeOp::Replace) {
+      s.savedWifi.clear();
+      s.savedWifi.aside = s.sketchWifiCount > 0;
+    }
+    s.conn.wifiSsid = s.change.ssid;
+    s.conn.wifiPassword = s.changePassword;
+    saveWifi(s.change.ssid, s.changePassword);
+    if (s.wifiChoosing) s.wifiChooser.upOn(s.wifiList.find(s.change.ssid));
+    say("Wi-Fi \"%s\" from IoTAPS kept\n", s.change.ssid.c_str());
+    ackWifiChange(s.change.id, "kept", s.change.ssid, nullptr);
+  }
+  s.changeOn = false;
+  s.changePassword = "";
+}
+
 // -- Secret rotation --------------------------------------------------------------------------
 // IoTAPS sends the next secret on .../rotate; the board keeps it, says so (attribute
 // rotation_ack), and IoTAPS changes the broker's password, which drops the board. It then
@@ -891,6 +1786,11 @@ String fingerprint(const String &secret) {
 bool rotates() {
   State &s = S();
   return s.storeReady && s.hasConnection && s.conn.topic.startsWith("v1/d/");
+}
+
+bool takesWifiChanges() {
+  State &s = S();
+  return rotates() && s.net != nullptr && s.net->needsSsid() && s.plat->aead() != nullptr && !(s.multi != nullptr && s.net == s.multi);
 }
 
 void saveRotation(const String &current) {
@@ -1271,7 +2171,7 @@ void handleConsoleLine(const String &line) {
   if (line == "IOTAPS:FORGET") {
     if (s.storeReady) s.store->forgetConnection();
     out.println("IOTAPS:OK");
-    restartNow();
+    restartNow(PLANNED_CONSOLE);
     return;
   }
   // Wi-Fi only: {"ssid": ..., "password": ...}, also for a sketch with its login compiled in.
@@ -1285,7 +2185,7 @@ void handleConsoleLine(const String &line) {
     }
     out.println("IOTAPS:OK");
     out.println("Wi-Fi saved: restarting");
-    restartNow();
+    restartNow(PLANNED_CONSOLE);
     return;
   }
   if (!line.startsWith("IOTAPS:CONFIG ")) return;
@@ -1301,7 +2201,7 @@ void handleConsoleLine(const String &line) {
     if (ssid[0] != '\0' && s.compiledSsid.length() == 0 && strlen(ssid) <= 32 && saveWifi(ssid, doc["wifi_password"] | "")) {
       out.println("IOTAPS:OK");
       out.println("Wi-Fi saved: restarting");
-      restartNow();
+      restartNow(PLANNED_CONSOLE);
       return;
     }
     why = "this firmware has its connection compiled in";
@@ -1321,7 +2221,7 @@ void handleConsoleLine(const String &line) {
   }
   out.println("IOTAPS:OK");
   out.println("Connection saved: restarting");
-  restartNow();
+  restartNow(PLANNED_CONSOLE);
 }
 
 void queueConsoleLine(const String &line);
@@ -1361,7 +2261,7 @@ bool consoleStep() {
   bool unconfigured = !s.hasConnection;
   if (s.consoleHold && now - s.consoleHoldAt >= HOLD_FOR_CONSOLE_MS) s.consoleHold = false;
   if (s.consoleHold && s.mqtt != nullptr && s.mqtt->connected()) {
-    disconnectCleanly();
+    disconnectCleanly(P::REASON_CONSOLE);
     if (s.linked) lostConnection();
   }
   bool busy = listening || unconfigured || s.consoleHold;
@@ -1410,6 +2310,11 @@ void onOta(const char *payload, size_t length) {
   } else if (s.updater == nullptr) {
     s.otaId = order.id;
     s.otaStatus = "failed: not supported on this board";
+  } else if ((why = otaRefusal(order, s.cfg.firmware)).length() > 0) {
+    // The platform's signature (keys built in), checked before anything is downloaded (1.0.2).
+    sayError("Update refused: %s\n", why.c_str());
+    s.otaId = order.id;
+    s.otaStatus = "failed: " + why;
   } else if (order.templateId.length() > 0 && hasText(defines.templateId) && order.templateId != defines.templateId) {
     // Another device type's image: this board keeps its firmware.
     s.otaId = order.id;
@@ -1450,9 +2355,10 @@ void runOta() {
     otaFailed("cannot save the connection for the new firmware");
     return;
   }
-  disconnectCleanly();
+  disconnectCleanly(P::REASON_UPDATE);
   s.mqtt->close();
   if (s.linked) lostConnection();
+  markStep(STEP_OTA);
   say("Downloading firmware %s (%u bytes)\n", s.otaOrder.version.c_str(), (unsigned)s.otaOrder.size);
   OtaDownload download(*s.net, *s.updater, *s.plat);
   String why = download.run(s.otaOrder);
@@ -1460,14 +2366,24 @@ void runOta() {
     otaFailed(why);
     return;
   }
-  say("Update %s\n", ("updated to " + s.otaOrder.version).c_str());
-  if (s.storeReady) s.store->saveOtaOutcome(s.otaOrder.id, "updated to " + s.otaOrder.version);
-  restartNow();
+  say("Update %s\n", (UPDATED_TO + s.otaOrder.version).c_str());
+  if (s.storeReady) {
+    s.store->saveOtaOutcome(s.otaOrder.id, UPDATED_TO + s.otaOrder.version);
+    if (s.probation) {
+      // This firmware is the previous one of the next: its probation ends with it (1.0.2).
+      JsonDocument stats;
+      readStats(stats);
+      stats.remove("probation");
+      writeStats(stats);
+    }
+  }
+  restartNow(PLANNED_UPDATE);
 }
 
 // -- Commands -------------------------------------------------------------------------------
 
 // Called from the MQTT session's loop: only queues, so handlers run in loop(), never here.
+bool onTrustMessage(const char *topic, const char *payload, size_t length);
 void onMessage(const char *topic, const char *payload, size_t length) {
   State &s = S();
   if (defines.dump != nullptr) defines.dump("<", topic, payload, length);
@@ -1479,6 +2395,11 @@ void onMessage(const char *topic, const char *payload, size_t length) {
     onRotate(payload, length);
     return;
   }
+  if (s.wifiTopic.length() > 0 && s.wifiTopic == topic) {
+    onWifiChange(payload, length);
+    return;
+  }
+  if (onTrustMessage(topic, payload, length)) return;
   if (s.setupTopic == topic) {
     readTelemetrySettings(payload, length);
     Guard guard;
@@ -1491,6 +2412,10 @@ void onMessage(const char *topic, const char *payload, size_t length) {
   if (result == P::CommandCleared || result == P::CommandOtherKey) return;
   if (result == P::CommandInvalid) {
     say("Ignored a command that is not schema version 1 on %s\n", topic);
+    return;
+  }
+  if (command.key == P::WIFI_POWER_KEY) {  // the library's own (1.0.2): never the sketch's handlers
+    restoreTxPower();
     return;
   }
   Guard guard;
@@ -1902,6 +2827,12 @@ void watchNetworkTask() {
     s.stuckSaid = false;
     return;
   }
+  // Still stuck after as long again: only a restart frees it (1.0.2).
+  if (s.stuckSaid && silent >= 2 * s.cfg.networkStuckMs && iotapsRestartAllowed()) {
+    sayWarn("\nThe network task has not come round for %lu s: restarting (networkStuckMs)\n", silent / 1000);
+    restartNow(PLANNED_NETWORK_STUCK);
+    return;
+  }
   if (s.stuckSaid) return;
   s.stuckSaid = true;
   sayWarn("\nThe network task has not come round for %lu s: its connection is remade when it is back (networkStuckMs); "
@@ -2048,6 +2979,15 @@ void writeLed(uint8_t level, Colour colour) {
   }
 }
 
+// Identify (1.0.2): whether the LED flashes white now; the time over, it stops.
+bool identifying(unsigned long now) {
+  State &s = S();
+  if (s.identifyAt == 0) return false;
+  if (now - s.identifyAt < s.identifyFor) return true;
+  s.identifyAt = 0;
+  return false;
+}
+
 // Every 20 ms from run() (and from an update's download where the network runs in run()).
 void ledStep() {
   State &s = S();
@@ -2056,12 +2996,25 @@ void ledStep() {
   if (s.ledAt != 0 && now - s.ledAt < 20) return;
   s.ledAt = stamp(now);
   bool warn = s.buttonDown && s.buttonWarned && !s.buttonCancelled;
+  if (!warn && identifying(now)) {
+    writeLed((now / 100) % 2 == 0 ? 255 : 0, {255, 255, 255});  // five flashes a second
+    return;
+  }
   uint8_t state = s.netState;
   bool smooth = s.ledPwm || s.ledKind == IOTAPS_LED_RGB;  // an addressable LED sets its own brightness
   writeLed(ledLevel(state, now, smooth, warn), ledColour(state, warn));
 }
 
 void requestForget();
+
+bool identify(unsigned long ms) {
+  State &s = S();
+  say("\nIdentify: this is %s%s\n", s.conn.username.c_str(), s.led >= 0 ? " (its status LED flashes white)" : "");
+  if (s.led < 0) return false;
+  s.identifyAt = stamp(millis());
+  s.identifyFor = ms;
+  return true;
+}
 
 // The setup button, from run(): held 5 s it warns, released then it forgets the Wi-Fi, held past
 // 10 s it cancels. A pin that is down at start counts only after it was up once.
@@ -2106,23 +3059,17 @@ void buttonStep() {
   }
 }
 
-// Forgets the Wi-Fi: a saved network, or the sketch's own where the board can be set up from a
-// phone (it is set aside until another Wi-Fi is flashed, so setup opens at boot).
+// Forgets the Wi-Fi: every saved network (1.0.2: all of them), and the sketch's own where the
+// board can be set up from a phone (they are set aside until another Wi-Fi is flashed, so setup
+// opens at boot and the networks set up next are the only ones).
 void forgetWifi() {
   State &s = S();
   if (!s.storeReady) return;
+  loadSavedWifi();
   bool fromPhone = s.plat->setupPortal() != nullptr || s.plat->bleSetupPortal() != nullptr;
-  if (s.baseSsid.length() == 0 || !fromPhone) {
-    saveWifi("", "");
-    return;
-  }
-  JsonDocument doc;
-  doc["ssid"] = "";
-  doc["forgotten"] = true;
-  doc["over"] = wifiFingerprint(s.baseSsid, s.basePassword);
-  String json;
-  serializeJson(doc, json);
-  s.store->saveWifi(json);
+  s.savedWifi.clear();
+  s.savedWifi.aside = s.sketchWifiCount > 0 && fromPhone;
+  saveSavedWifi();
 }
 
 // -- The serial console ------------------------------------------------------------------------
@@ -2273,17 +3220,28 @@ bool runBuiltIn(const String &line) {
       out.println(TEXT(": no Wi-Fi"));
       return true;
     }
+    int8_t inUse = s.wifiList.find(s.conn.wifiSsid);
     if (s.conn.wifiSsid.length() == 0) {
       out.print(TEXT("Wi-Fi: none yet"));
     } else {
       out.print(TEXT("Wi-Fi: \""));
       out.print(s.conn.wifiSsid);
-      out.print(s.wifiSaved ? "\" (saved by Wi-Fi setup)" : "\" (from the sketch)");
+      out.print(inUse >= 0 && s.wifiList.saved[inUse] ? "\" (saved by Wi-Fi setup)" : "\" (from the sketch)");
     }
     out.print(s.networkReported ? ", up" : ", down");
     if (s.inSetup) out.print(s.portal != nullptr ? ", setup open (hotspot)" : ", setup open");
     out.println();
     if (s.networkReported) out.println(s.net->describe());
+    // 1.0.2: the other networks the board may join, in the order it tries them after a restart.
+    bool others = false;
+    for (uint8_t i = 0; i < s.wifiList.count; i++) {
+      if ((int8_t)i == inUse) continue;
+      out.print(others ? TEXT(", \"") : TEXT("Also: \""));
+      out.print(s.wifiList.at[i]->ssid);
+      out.print(s.wifiList.saved[i] ? TEXT("\" (saved)") : TEXT("\" (from the sketch)"));
+      others = true;
+    }
+    if (others) out.println();
     return true;
   }
   if (name == "forget-wifi") {
@@ -2458,7 +3416,8 @@ struct CloudSetting {
   bool never;
 };
 const CloudSetting CLOUD_SETTINGS[] = {
-    {"heartbeat_s", 10, 3600, 120, 1, false},         {"keepalive_s", 5, 600, 45, 1, false},
+    {"heartbeat_s", 10, 3600, 120, 1, false},
+    {"keepalive_s", 5, BROKER_MAX_KEEPALIVE_S, LIBRARY_KEEPALIVE_S, 1, false},
     {"offline_restart_s", 60, 604800, 0, 1000, true}, {"network_stuck_s", 30, 3600, 0, 1000, true},
     {"failover_s", 10, 3600, 60, 1000, false},        {"failback_s", 60, 86400, 300, 1000, false},
 };
@@ -2551,7 +3510,15 @@ void addBoardMetrics(JsonObject values) {
   s.runCountAt = now;
   values["reconnects"] = s.links > 0 ? s.links - 1 : 0;
   values["net_switches"] = s.netSwitches;
-  if (s.bootCount > 0) values["boot_count"] = s.bootCount;
+  if (s.bootCount > 0) {
+    values["boot_count"] = s.bootCount;
+    // Unplanned restarts by kind, since the store was made, and the crash restarts in a row before
+    // this start, each soon after starting (1.0.2; 0 once this run is past that).
+    values["resets_watchdog"] = s.resetsWatchdog;
+    values["resets_panic"] = s.resetsPanic;
+    values["resets_brownout"] = s.resetsBrownout;
+    values["crash_loop"] = s.crashLoop;
+  }
   values["offline_s"] = (s.offlineTotalMs + (s.linked ? 0 : now - s.offlineSince)) / 1000;
   if (s.net != nullptr) s.net->addMetrics(values);
   if (s.cfg.ledPin >= 0) values["led_on"] = (bool)s.boardLedOn;
@@ -2570,6 +3537,21 @@ void systemAttributes(JsonObject out) {
   out["health_every_s"] = healthEveryMs() / 1000UL;
   out["telemetry_by"] = s.cfg.cloudInterval && s.cloudEveryMs > 0 ? "cloud" : "sketch";
   if (s.offline.storing()) out["store_kb"] = (unsigned long)(s.offline.limit() / 1024);
+  // What the board trusts the broker with, and the last day that trust verifies it (1.0.2).
+  if (s.trustKind != nullptr) {
+    out["tls_trust"] = s.trustKind;
+    const char *until = s.bundleInUse ? (const char *)s.bundleExpires : trustExpires(s.trustKind);
+    if (until != nullptr && until[0] != '\0') out["tls_trust_expires"] = until;
+  }
+  // The trust bundle from IoTAPS kept in flash, in use or not (1.0.2).
+  if (TAKES_TRUST_BUNDLES && s.bundleVersion > 0) out["tls_trust_bundle"] = s.bundleVersion;
+  // Lowered after brownout restarts in a row (1.0.2): the most the Wi-Fi sends with, in dBm; 0 once
+  // IoTAPS restored the full power in this run (the platform keeps the last value it was sent).
+  if (s.txLimited) {
+    out["wifi_tx_power"] = TX_STEPS_DBM[s.txStep - 1];
+  } else if (s.txRestored) {
+    out["wifi_tx_power"] = 0;
+  }
   if (s.net == nullptr) return;
   out["net_type"] = s.net->kind();
   s.net->addDetails(out, s.cfg.reportNetworkIds);
@@ -2602,6 +3584,13 @@ void builtInAttributes(JsonObject out) {
   out["iotaps_sdk"] = IOTAPS_VERSION;
   out["chip"] = s.plat->chip();  // the board family: esp32, esp8266, rp2040, samd21...
   out["reset_reason"] = s.plat->resetReason();  // why the board last started
+  if (s.recordKept) {
+    // Where and when, from the breadcrumb (1.0.2): "unknown" after a power cut.
+    out["last_reset_step"] = s.lastResetKnown ? resetStepName(s.lastResetStep) : "unknown";
+    out["last_reset_uptime_s"] = s.lastResetUptimeS;
+    out["last_reset_heap"] = s.lastResetHeap;
+    out["last_reset_planned"] = plannedName(s.lastResetPlanned);
+  }
   out["heartbeat_s"] = String(s.heartbeatSeconds);
   out["keepalive_s"] = String(s.cfg.keepAliveSeconds);
   // The device type the firmware was built for (IOTAPS_TEMPLATE_ID, Library v1): the console
@@ -2774,6 +3763,222 @@ void publishAll(bool force) {
   }
 }
 
+// -- Trust bundles from IoTAPS (1.0.2) ---------------------------------------------------------
+//
+// IoTAPS keeps one signed bundle of roots for its broker's certificate retained on P::TRUST_TOPIC.
+// A board that takes them (S().trustUpdates) checks the manifest's signature with the platform's
+// keys, gathers the PEM's slices, checks their SHA-256, keeps the bundle in flash and uses it from
+// the next connection on, before the roots it was given. Three certificate failures in a row with
+// the trust in use change to the other one, so a bad bundle cannot keep the board away, and a
+// bundle still helps once the board's own roots have ended. An ended bundle is not used.
+
+bool isTlsCertError(int code, const char *text);
+const uint8_t TRUST_SWITCH_FAILURES = 3;
+
+// Whether today (UTC) is after `lastDay` (YYYY-MM-DD); false while the clock is not known.
+bool endedBefore(const char *lastDay) {
+  time_t now = currentTime();
+  if (now < P::CLOCK_VALID_AFTER || lastDay == nullptr || lastDay[0] == '\0') return false;
+  char today[24];
+  P::formatUtc(now, today, sizeof(today));
+  today[10] = '\0';
+  return strcmp(today, lastDay) > 0;
+}
+
+// What the TLS checks the broker with from now on: the bundle kept, or the roots the board was
+// given (rootCa, the console's setup, the library's). False when the network cannot use them.
+bool useTrust(bool bundle) {
+  State &s = S();
+  bundle = TAKES_TRUST_BUNDLES && bundle;
+  s.net->trustMode(bundle ? (uint8_t)IOTAPS_TRUST_BUNDLE : s.cfg.tlsTrust);
+  bool ok = s.net->trust(bundle ? s.bundlePem.c_str() : s.conn.caPem.c_str());
+  s.bundleInUse = bundle && ok;
+  s.trustCertFailures = 0;
+  if (ok) sayTrust();
+  return ok;
+}
+
+// The bundle kept in flash, at begin(): {"version","expires","pem"}.
+void loadTrustBundle() {
+  State &s = S();
+  String json;
+  if (!s.store->loadTrust(json)) return;
+  JsonDocument doc;
+  size_t length = json.length();  // an lvalue, as everywhere: one instantiation of the JSON reader
+  if (deserializeJson(doc, json.c_str(), length) != DeserializationError::Ok) return;
+  long version = doc["version"] | 0L;
+  const char *pem = doc["pem"] | "";
+  if (version < 1 || strstr(pem, "-----BEGIN CERTIFICATE-----") == nullptr) return;
+  s.bundleVersion = version;
+  snprintf(s.bundleExpires, sizeof(s.bundleExpires), "%s", (const char *)(doc["expires"] | ""));
+  s.bundlePem = pem;
+}
+
+// Before each connection: a bundle that ended gives way to the board's own roots.
+void chooseTrust() {
+  State &s = S();
+  if (!TAKES_TRUST_BUNDLES || !s.bundleInUse || !endedBefore(s.bundleExpires)) return;
+  sayWarn("Trust bundle %ld from IoTAPS ended on %s: using the board's own roots\n", s.bundleVersion, s.bundleExpires);
+  useTrust(false);
+}
+
+// After a failed connection: the broker's certificate failed TRUST_SWITCH_FAILURES times in a row
+// with the trust in use, so the other one gets its turn.
+void countTrustFailure() {
+  State &s = S();
+  if (!TAKES_TRUST_BUNDLES || s.bundleVersion == 0 || s.mqtt->failure() != MqttSession::NetworkFailed) return;
+  char text[96] = {0};
+  int code = s.net->tlsError(text, sizeof(text));
+  if (code == 0 || !isTlsCertError(code, text)) return;
+  if (++s.trustCertFailures < TRUST_SWITCH_FAILURES) return;
+  s.trustCertFailures = 0;
+  bool toBundle = !s.bundleInUse;
+  if (toBundle && endedBefore(s.bundleExpires)) return;
+  sayWarn("The broker's certificate failed %u times in a row with %s: trying %s\n", (unsigned)TRUST_SWITCH_FAILURES,
+          toBundle ? "the board's own roots" : "the trust bundle from IoTAPS",
+          toBundle ? "the trust bundle from IoTAPS" : "the board's own roots");
+  if (!useTrust(toBundle) && toBundle) useTrust(false);
+}
+
+void dropTrustPending() {
+  State &s = S();
+  free(s.trustBuffer);
+  s.trustBuffer = nullptr;
+  s.trustGot = 0;
+  s.trustPartsWanted = false;
+  s.pendingVersion = 0;
+}
+
+void refuseTrustBundle(long version, const String &why) {
+  S().trustRefusedVersion = version;
+  sayWarn("Refused trust bundle %ld from IoTAPS: %s\n", version, why.c_str());
+  dropTrustPending();
+}
+
+void onTrustManifest(const char *payload, size_t length) {
+  State &s = S();
+  P::TrustManifest manifest;
+  String why;
+  if (!P::parseTrustManifest(payload, length, manifest, why)) {
+    if (why.length() > 0) sayWarn("Ignored a trust bundle from IoTAPS: %s\n", why.c_str());
+    return;
+  }
+  // Kept already, refused once, or arriving now.
+  if (manifest.version <= s.bundleVersion || manifest.version == s.trustRefusedVersion) return;
+  if (s.trustBuffer != nullptr && s.pendingVersion == manifest.version) return;
+  String refusal = trustRefusal(manifest);
+  if (refusal.length() == 0 && endedBefore(manifest.expires)) {
+    refusal = IOTAPS_FLASH_TEXT("it ended on ");
+    refusal += manifest.expires;
+  }
+  if (refusal.length() > 0) {
+    refuseTrustBundle(manifest.version, refusal);
+    return;
+  }
+  dropTrustPending();
+  s.trustBuffer = (char *)malloc(manifest.size + 1);
+  if (s.trustBuffer == nullptr) {
+    sayWarn("No memory for trust bundle %ld (%u B): retrying at the next connection\n",
+            manifest.version, (unsigned)manifest.size);
+    return;
+  }
+  s.pendingVersion = manifest.version;
+  s.pendingSize = manifest.size;
+  s.pendingParts = manifest.parts;
+  memcpy(s.pendingSha, manifest.sha256, sizeof(s.pendingSha));
+  memcpy(s.pendingExpires, manifest.expires, sizeof(s.pendingExpires));
+  s.trustPartsWanted = true;  // trustStep() subscribes to the slices
+  say("IoTAPS sent trust bundle %ld (valid until %s): receiving it\n", manifest.version, s.pendingExpires);
+}
+
+// All the slices came: the PEM must have the manifest's SHA-256. Then it is kept in flash and
+// used from the next connection.
+void keepTrustBundle() {
+  State &s = S();
+  long version = s.pendingVersion;
+  s.trustBuffer[s.pendingSize] = '\0';
+  Sha256 sha;
+  sha.update((const uint8_t *)s.trustBuffer, s.pendingSize);
+  char hex[65];
+  sha.finishHex(hex);
+  if (strcmp(s.pendingSha, hex) != 0) {
+    refuseTrustBundle(version, IOTAPS_FLASH_TEXT("its PEM does not match the manifest's SHA-256"));
+    return;
+  }
+  if (strstr(s.trustBuffer, "-----BEGIN CERTIFICATE-----") == nullptr) {
+    refuseTrustBundle(version, IOTAPS_FLASH_TEXT("it holds no certificate"));
+    return;
+  }
+  String json;
+  {
+    JsonDocument doc;
+    doc["version"] = version;
+    doc["expires"] = (const char *)s.pendingExpires;
+    doc["pem"] = (const char *)s.trustBuffer;
+    serializeJson(doc, json);
+  }
+  if (!s.store->saveTrust(json)) {
+    refuseTrustBundle(version, IOTAPS_FLASH_TEXT("there is no room to keep it in flash"));
+    return;
+  }
+  s.bundleVersion = version;
+  memcpy(s.bundleExpires, s.pendingExpires, sizeof(s.bundleExpires));
+  s.bundlePem = s.trustBuffer;
+  dropTrustPending();
+  say("Kept trust bundle %ld from IoTAPS (valid until %s): used from the next connection\n", version, s.bundleExpires);
+  // The TLS only keeps a pointer to the PEM, read at the next handshake: it takes the new one now
+  // (the old one is gone), and this session goes on as it is.
+  if (!useTrust(true)) useTrust(false);
+  Guard guard;
+  s.attributesDue = true;  // tls_trust_bundle
+}
+
+void onTrustPart(uint8_t index, const char *payload, size_t length) {
+  State &s = S();
+  if (s.trustBuffer == nullptr || index > s.pendingParts || length == 0) return;
+  JsonDocument doc;
+  if (deserializeJson(doc, payload, length) != DeserializationError::Ok) return;
+  if ((doc["version"] | 0L) != s.pendingVersion) return;  // a slice of another bundle
+  JsonString data = doc["data"].as<JsonString>();
+  size_t offset = (size_t)(index - 1) * P::TRUST_PART_BYTES;
+  size_t expected = index < s.pendingParts ? P::TRUST_PART_BYTES : s.pendingSize - offset;
+  if (data.isNull() || data.size() != expected) {
+    refuseTrustBundle(s.pendingVersion, IOTAPS_FLASH_TEXT("a slice of it has the wrong length"));
+    return;
+  }
+  memcpy(s.trustBuffer + offset, data.c_str(), expected);
+  s.trustGot |= (uint8_t)(1u << (index - 1));
+  if (s.trustGot == (uint8_t)((1u << s.pendingParts) - 1)) keepTrustBundle();
+}
+
+// From onMessage(): true when the topic was the trust bundle's.
+bool onTrustMessage(const char *topic, const char *payload, size_t length) {
+  if (!TAKES_TRUST_BUNDLES || !S().trustUpdates) return false;
+  if (strcmp(topic, P::TRUST_TOPIC) == 0) {
+    onTrustManifest(payload, length);
+    return true;
+  }
+  uint8_t index = P::trustPartIndex(topic);
+  if (index == 0) return false;
+  onTrustPart(index, payload, length);
+  return true;
+}
+
+// The slices are subscribed only while a newer bundle is being received, and outside the message
+// handler (a SUBSCRIBE waits for its SUBACK).
+void trustStep() {
+  State &s = S();
+  if (!TAKES_TRUST_BUNDLES || !s.trustPartsWanted || s.trustPartsSubscribed) return;
+  s.trustPartsWanted = false;
+  if (s.mqtt->subscribe(P::TRUST_PARTS_FILTER, 1)) {
+    s.trustPartsSubscribed = true;
+  } else {
+    sayWarn("Could not subscribe to the trust bundle's slices (error %d): retrying at the next connection\n",
+            s.mqtt->lastError());
+    dropTrustPending();
+  }
+}
+
 // -- The connection -------------------------------------------------------------------------
 
 // The broker closes the connection (or answers SUBACK 0x80) when it refuses a subscription.
@@ -2781,6 +3986,7 @@ void publishAll(bool force) {
 // restart; a transient timeout or error -9 simply retries on the next connection.
 bool subscribeAll() {
   State &s = S();
+  petWatchdog();
   if (!s.mqtt->subscribe(s.commandTopic.c_str(), 1)) {
     if (s.mqtt->failure() == MqttSession::Refused) {
       sayError("The broker refused the command topic\n");
@@ -2790,6 +3996,7 @@ bool subscribeAll() {
     return false;
   }
   // Every board reads .../config for its intervals and platform defaults.
+  petWatchdog();
   if (!s.configRefused && !s.mqtt->subscribe(s.setupTopic.c_str(), 1)) {
     if (s.mqtt->failure() == MqttSession::Refused) {
       sayWarn("The broker refused the config topic\n");
@@ -2800,6 +4007,7 @@ bool subscribeAll() {
     return false;
   }
   // Secret rotation: a broker without the topic only leaves rotation off.
+  petWatchdog();
   if (s.rotateTopic.length() > 0 && !s.mqtt->subscribe(s.rotateTopic.c_str(), 1)) {
     if (s.mqtt->failure() == MqttSession::Refused) {
       s.rotateTopic = "";
@@ -2808,7 +4016,18 @@ bool subscribeAll() {
     }
     return false;
   }
+  // Wi-Fi changes (1.0.2): a broker without the topic only leaves them off.
+  petWatchdog();
+  if (s.wifiTopic.length() > 0 && !s.mqtt->subscribe(s.wifiTopic.c_str(), 1)) {
+    if (s.mqtt->failure() == MqttSession::Refused) {
+      s.wifiTopic = "";
+    } else {
+      sayWarn("Could not subscribe to the Wi-Fi change topic (error %d); retrying\n", s.mqtt->lastError());
+    }
+    return false;
+  }
   // No updates here: no need for the topic.
+  petWatchdog();
   if (!s.otaRefused && s.updater != nullptr && !s.mqtt->subscribe(s.otaTopic.c_str(), 1)) {
     if (s.mqtt->failure() == MqttSession::Refused) {
       s.otaRefused = true;
@@ -2820,13 +4039,33 @@ bool subscribeAll() {
   }
   // Metadata and the viewer, last: a platform without them only leaves
   // them off.
+  petWatchdog();
   if (extrasHooks != nullptr) extrasHooks->subscribe();
+  // Trust bundles (1.0.2): a broker without the topic only leaves them off until the next start.
+  petWatchdog();
+  if (TAKES_TRUST_BUNDLES && s.trustUpdates && !s.trustRefused && s.mqtt->connected() &&
+      !s.mqtt->subscribe(P::TRUST_TOPIC, 1)) {
+    if (s.mqtt->failure() == MqttSession::Refused) {
+      s.trustRefused = true;
+      sayWarn("The broker refused the trust bundle topic: trust updates are off until the next restart\n");
+    } else {
+      sayWarn("Could not subscribe to the trust bundle topic (error %d); retrying\n", s.mqtt->lastError());
+    }
+    return false;
+  }
   return s.mqtt->connected();
+}
+
+// A wait between half and all of `ms`, at random: boards that lost IoTAPS together (a broker
+// restart) come back spread out instead of all at the same moment (1.0.2).
+unsigned long jittered(unsigned long ms) {
+  unsigned long half = ms / 2;
+  return half + (unsigned long)(S().plat->random32() % (ms - half + 1));
 }
 
 void backOff() {
   State &s = S();
-  s.nextAttemptAt = millis() + s.backoffMs;
+  s.nextAttemptAt = millis() + jittered(s.backoffMs);
   s.backoffMs = s.backoffMs * 2 > MAX_BACKOFF_MS ? MAX_BACKOFF_MS : s.backoffMs * 2;
 }
 
@@ -2891,6 +4130,10 @@ void explainConnectFailure() {
       sayError("IoTAPS refused the credential (bad username or password): issue a new one on the device's Connect tab\n");
     } else if (code == 5) {
       sayError("IoTAPS refused the connection (not authorised): the client ID must be the device ID and the device enabled\n");
+    } else if (code == 2) {
+      sayError("IoTAPS refused the connection (identifier rejected, return code 2): the client ID must be the device ID, "
+               "and the keepalive at most %u s\n",
+               (unsigned)BROKER_MAX_KEEPALIVE_S);
     } else {
       sayWarn("IoTAPS refused the connection (return code %d)\n", code);
     }
@@ -2925,14 +4168,101 @@ void explainConnectFailure() {
   }
 }
 
-// MCUboot's rollback: a new image on trial that has not reached IoTAPS goes back to the old one.
-// Checked every network step, also while Wi-Fi setup is open.
-void rollBackFailedTrial() {
+// A new firmware on trial that has not reached IoTAPS goes back to the previous one (MCUboot; the
+// ESP32 from 1.0.2): after Updater::TRIAL_MS with the network up (or without trust in the
+// broker, the firmware's own fault), or TRIAL_MAX_MS in all, when iotapsRestartAllowed() agrees.
+// Checked every network step, also while Wi-Fi setup is open. Any restart before the firmware
+// reached IoTAPS, planned or not, goes back too: the bootloader decides that.
+void trialStep() {
   State &s = S();
-  if (!s.linked && s.updater != nullptr && s.updater->trialBoot() && millis() - s.begunAt >= Updater::TRIAL_MS) {
-    sayWarn("\nThe new firmware has not reached IoTAPS in %lu s: restarting into the previous one\n", Updater::TRIAL_MS / 1000);
-    restartNow();
+  if (!s.onTrial) return;
+  unsigned long now = millis();
+  if (s.networkReported || !s.trusted) s.trialNetMs += now - s.trialTickAt;
+  s.trialTickAt = now;
+  bool withNetwork = s.trialNetMs >= Updater::TRIAL_MS;
+  if (!withNetwork && now - s.begunAt < Updater::TRIAL_MAX_MS) return;
+  if (!iotapsRestartAllowed()) return;  // asked again at the next step
+  String why = newFirmware(s.trialVersion);
+  why += IOTAPS_FLASH_TEXT(" did not reach IoTAPS in ");
+  why += String((withNetwork ? Updater::TRIAL_MS : Updater::TRIAL_MAX_MS) / 60000);
+  why += withNetwork ? IOTAPS_FLASH_TEXT(" min with the network up") : IOTAPS_FLASH_TEXT(" min");
+  sayWarn("\n%s: restarting into the previous firmware\n", why.c_str());
+  if (s.storeReady) s.store->saveOtaOutcome(s.otaId, rolledBackOutcome(why));
+  beforeRestart(PLANNED_TRIAL);
+  if (!s.updater->rollBack()) s.plat->restart();  // a restart before confirm() goes back as well
+}
+
+// The new firmware reached IoTAPS: kept (until now its bootloader would go back). It is on
+// probation until it has run CRASH_WINDOW_S once: a crash loop before that goes back too (1.0.2).
+void keepTrial() {
+  State &s = S();
+  s.onTrial = false;
+  s.updater->confirm();
+  say("Update confirmed: this firmware is kept\n");
+  if (s.storeReady && s.otaId.length() > 0) {
+    String id, status;
+    s.store->takeOtaOutcome(id, status);  // "rolled back", for a restart before now
+    if (!s.startSettled) {
+      JsonDocument stats;
+      readStats(stats);
+      stats["probation"]["id"] = s.otaId;
+      stats["probation"]["version"] = s.trialVersion;
+      String image = s.updater->imageId();
+      if (image.length() > 0) stats["probation"]["image"] = image;
+      s.probation = writeStats(stats);
+    }
   }
+  if (s.otaStatus.length() > 0) reportOta();  // "updated to ...", held back until the firmware is kept
+}
+
+// This run passed CRASH_WINDOW_S (1.0.2): not a crash loop, and an update on probation is kept for good.
+void settleStart() {
+  State &s = S();
+  if (s.startSettled || millis() - s.begunAt < CRASH_WINDOW_S * 1000UL) return;
+  s.startSettled = true;
+  if (s.crashLoop == 0 && !s.probation) return;
+  s.crashLoop = 0;
+  s.probation = false;
+  JsonDocument stats;
+  readStats(stats);
+  stats.remove("crash_loop");
+  stats.remove("probation");
+  writeStats(stats);
+}
+
+// At begin(): the outcome the last update left, and whether this start tries a new firmware
+// (1.0.2). On trial, the store keeps "failed: rolled back" until the firmware reached IoTAPS: if
+// it restarts before that, its bootloader goes back, and the previous firmware reports why.
+void takeUpdateOutcome() {
+  State &s = S();
+  String id, status;
+  bool waiting = s.storeReady && s.store->takeOtaOutcome(id, status);
+  s.onTrial = s.updater != nullptr && s.updater->trialBoot();
+  if (s.onTrial && s.storeReady && !waiting) {
+    // Not an image IoTAPS installed (ArduinoOTA, the sketch's own updater): kept at once, as the
+    // board's core keeps it without the library.
+    s.updater->confirm();
+    s.onTrial = false;
+  }
+  if (!waiting) return;
+  String version = status.startsWith(UPDATED_TO) ? status.substring(strlen(UPDATED_TO)) : String();
+  s.otaId = id;
+  s.otaStatus = status;
+  if (s.onTrial) {
+    s.trialVersion = version;
+    String why = newFirmware(version);
+    why += IOTAPS_FLASH_TEXT(" restarted before it reached IoTAPS");
+    s.store->saveOtaOutcome(id, rolledBackOutcome(why));
+    return;  // reported once the firmware is kept (keepTrial)
+  }
+  // The new firmware never started the library (a crash before IoTAPS.begin()): the bootloader
+  // gave it up and this is the previous firmware again.
+  if (version.length() > 0 && s.updater != nullptr && s.updater->rolledBack()) {
+    String why = version;
+    why += IOTAPS_FLASH_TEXT(" restarted before it started IoTAPS");
+    s.otaStatus = rolledBackOutcome(why);
+  }
+  reportOta();
 }
 
 // Opt-in only (offlineRestartMs, default 0): network and server problems never restart the board.
@@ -2940,7 +4270,7 @@ void restartIfOfflineTooLong() {
   State &s = S();
   if (s.cfg.offlineRestartMs == 0 || s.linked || millis() - s.offlineSince < s.cfg.offlineRestartMs) return;
   sayWarn("\nNo connection to IoTAPS for %lu s: restarting (offlineRestartMs)\n", s.cfg.offlineRestartMs / 1000);
-  restartNow();
+  restartNow(PLANNED_OFFLINE);
 }
 
 void dot() {
@@ -2949,6 +4279,39 @@ void dot() {
     say(".");
     s.lastDot = millis();
   }
+}
+
+// TLS that cannot get memory for its handshake does not heal by retrying with the same heap:
+// after TLS_MEMORY_FAILURES in a row since the last connection the board restarts cleanly, unless
+// the sketch turned that off or iotapsRestartAllowed() says not now (1.0.2).
+void healTlsMemory() {
+  State &s = S();
+  if (s.mqtt->failure() != MqttSession::NetworkFailed) return;
+  char text[96] = {0};
+  int code = s.net->tlsError(text, sizeof(text));
+  if (code != TLS_NO_MEMORY_MBEDTLS && code != TLS_NO_MEMORY_BEARSSL) return;
+  if (s.tlsMemoryFailures < 255) s.tlsMemoryFailures++;
+  if (!s.cfg.tlsMemoryRestart || s.tlsMemoryFailures < TLS_MEMORY_FAILURES || !iotapsRestartAllowed()) return;
+  sayWarn("TLS could not get memory for its handshake %u times in a row: restarting to free it (tlsMemoryRestart)\n",
+          (unsigned)s.tlsMemoryFailures);
+  restartNow(PLANNED_TLS_MEMORY);
+}
+
+// CONNACK 2 (identifier rejected) is what an MQTT 3.1.1 broker answers to a keepalive above its
+// limit (IoTAPS: 300 s). A keepalive the sketch or IoTAPS chose then gives way to the library's,
+// for this boot, and the board tries again at once (1.0.2). True when it did.
+bool keepAliveRefused() {
+  State &s = S();
+  if (s.mqtt->failure() != MqttSession::Refused || s.mqtt->returnCode() != 2) return false;
+  if (s.cfg.keepAliveSeconds == LIBRARY_KEEPALIVE_S) return false;
+  sayWarn("IoTAPS refused the keepalive of %u s (identifier rejected; its broker takes at most %u s): using %u s\n",
+          (unsigned)s.cfg.keepAliveSeconds, (unsigned)BROKER_MAX_KEEPALIVE_S, (unsigned)LIBRARY_KEEPALIVE_S);
+  s.cfg.keepAliveSeconds = LIBRARY_KEEPALIVE_S;
+  s.pendingKeepAlive = 0;
+  if (s.cfg.linkTimeoutMs < 0) s.linkTimeoutMs = (unsigned long)LIBRARY_KEEPALIVE_S * 1500UL + 3UL * s.cfg.replyTimeoutMs;
+  s.mqtt->setOptions(LIBRARY_KEEPALIVE_S, s.cfg.replyTimeoutMs);
+  s.nextAttemptAt = millis();
+  return true;
 }
 
 // One step towards IoTAPS: the network, the clock, then the broker. Each wait is bounded by
@@ -2962,7 +4325,10 @@ void connectStep() {
     s.networkStarted = true;
   }
   unsigned long now = millis();
-  if (!s.net->step(now)) {
+  // A Wi-Fi change on trial is joined alone (1.0.2); the chooser waits for its outcome.
+  bool trying = s.changeOn && s.changeLeft && !s.changeReverting;
+  if (!(trying ? s.net->step(now) : wifiStep(now))) {
+    markStep(STEP_WIFI);
     s.networkReported = false;
     // Wi-Fi down for setupAfterMs (a moved router, a changed password), before or after the
     // board was online: setup again (setupDue).
@@ -2982,11 +4348,22 @@ void connectStep() {
   }
   if (!s.networkReported) {
     String about = s.net->describe();
+    if (s.wifiChoosing) about = "\"" + s.conn.wifiSsid + "\"" + (about.length() > 0 ? ", " + about : String());
     say("\nNetwork up%s%s\n", about.length() > 0 ? ", " : "", about.c_str());
     s.networkReported = true;
+    s.wifiUpAt = now;
+  }
+  // Several Wi-Fi networks (1.0.2): IoTAPS out of reach over this one (no internet behind it, a
+  // sign-in page) for WIFI_NO_IOTAPS_MS: the others first. A deliberate hold never comes here.
+  if (s.wifiChoosing && now - s.wifiUpAt >= WIFI_NO_IOTAPS_MS && now - s.offlineSince >= WIFI_NO_IOTAPS_MS) {
+    sayWarn("\nIoTAPS out of reach over Wi-Fi \"%s\" for %lu s: trying the other networks first\n", s.conn.wifiSsid.c_str(),
+            WIFI_NO_IOTAPS_MS / 1000);
+    s.wifiChooser.giveUp();
+    return;
   }
   // A TLS certificate is only valid at the right date and time.
   if (currentTime() < P::CLOCK_VALID_AFTER) {
+    markStep(STEP_CLOCK);
     if (!s.clockStarted) {
       s.net->startClock();
       say("Setting the clock");
@@ -3024,12 +4401,8 @@ void connectStep() {
     s.clockReported = true;
   }
   if ((long)(millis() - s.nextAttemptAt) < 0) return;
+  chooseTrust();
   sayDebug("Connecting to %s:%u with TLS...\n", s.conn.host.c_str(), s.conn.port);
-#if defined(ESP32)
-  // The original ESP32 cannot check ISRG Root X1 (4096-bit). The library trusts the
-  // 2048-bit Let's Encrypt intermediates that sign the broker certificate.
-  sayDebug("TLS trust: Let's Encrypt YR1, YR2 and YR3\n");
-#endif
   applyPendingKeepAlive();
   // Every attempt is a new session, and the will goes with CONNECT, so it is set right before.
   nextSession();
@@ -3040,20 +4413,27 @@ void connectStep() {
     String who = "client " + s.conn.clientId + ", user " + s.conn.username;  // never the password
     defines.dump(">", "CONNECT", who.c_str(), who.length());
   }
+  markStep(STEP_CONNECT);  // DNS, TLS and the MQTT CONNECT
+  unsigned long connectStarted = millis();
   if (s.mqtt->connect(s.conn.clientId.c_str(), s.conn.username.c_str(), connectPassword())) {
     s.refused = false;
+    s.tlsMemoryFailures = 0;
+    s.trustCertFailures = 0;
+    // What the handshake cost (1.0.2): the trust a board can afford is measured with this.
+    sayDebug("TLS and MQTT connect: %lu ms, free memory %ld B, largest block %ld B\n", millis() - connectStarted,
+             s.plat->freeHeap(), s.plat->largestBlock());
     connectedWith();
+    markStep(STEP_SUBSCRIBE);
     // Subscribe on the clean post-CONNACK stream before publishing QoS 1 status, so a delayed
     // PUBACK can never collide with SUBACK and trigger error -9 (missing or wrong packet).
     if (subscribeAll()) {
       publishStatus(true, 1);
       s.lastStatusAt = millis();
+      markStep(STEP_ONLINE);
       say("Connected to IoTAPS\n");
-      if (s.updater != nullptr && s.updater->trialBoot()) {
-        // A new image that reached IoTAPS is kept; until now the bootloader would go back.
-        s.updater->confirm();
-        say("Update confirmed: this firmware is kept\n");
-      }
+      if (s.onTrial) keepTrial();
+      wifiChangeLinked();
+      noteWifiWorked();
       s.links++;
       s.offlineTotalMs += millis() - s.offlineSince;
       s.linked = true;
@@ -3070,15 +4450,24 @@ void connectStep() {
     }
     s.mqtt->close();
   }
+  if (keepAliveRefused()) return;  // not the secret's fault: the same secret again, at once
   if (s.rotUsingPending) {
     // IoTAPS has not switched to the next secret yet: the current one, at once.
     s.rotPendingFailed = true;
     s.nextAttemptAt = millis();
     return;
   }
+  int refusedWith = s.mqtt->failure() == MqttSession::Refused ? s.mqtt->returnCode() : 0;
+  if (s.rotPending.length() > 0 && (refusedWith == 4 || refusedWith == 5)) {
+    // The current secret is refused: IoTAPS switched to the next one while the try with it failed
+    // for another reason (a network blip). The next try uses the next secret again (1.0.2).
+    s.rotPendingFailed = false;
+  }
   sayWarn("MQTT connection failed (error %d, return code %d); retrying in %lu s\n", s.mqtt->lastError(),
           s.mqtt->returnCode(), s.backoffMs / 1000);
   explainConnectFailure();
+  countTrustFailure();
+  healTlsMemory();
   backOff();
 }
 
@@ -3143,12 +4532,13 @@ void lostConnection() {
   s.online = false;
   s.offlineSince = millis();
   sayWarn("Connection to IoTAPS lost (error %d)\n", s.mqtt->lastError());
-  // A connection that keeps dropping soon after it was made backs off like a failed one.
+  // A connection that keeps dropping soon after it was made backs off like a failed one. After a
+  // stable link the first try comes within RECONNECT_SPREAD_MS, at a moment of this board's own.
   if (millis() - s.linkedAt < STABLE_LINK_MS) {
     backOff();
   } else {
     s.backoffMs = 1000;
-    s.nextAttemptAt = millis();
+    s.nextAttemptAt = millis() + s.plat->random32() % (RECONNECT_SPREAD_MS + 1);
   }
   queueEvent(IoTAPSEventRegistrar::Disconnected);
 }
@@ -3173,16 +4563,16 @@ void processRequests() {
   if (restart) {
     if (s.started && s.mqtt != nullptr) {
       publishAll(true);
-      disconnectCleanly();
+      disconnectCleanly(forget ? P::REASON_SETUP : P::REASON_RESTART);
     }
-    restartNow();
+    restartNow(forget ? PLANNED_SETUP : PLANNED_RESTART);
     return;
   }
   if (hold != s.held) {
     s.held = hold;
     if (hold && s.started && s.mqtt != nullptr) {
       publishAll(true);
-      disconnectCleanly();
+      disconnectCleanly(nullptr);  // the gateway holds a silent board: an ordinary offline
       if (s.linked) lostConnection();
     }
     if (!hold) {
@@ -3198,6 +4588,34 @@ void processRequests() {
     s.backoffMs = 1000;
     s.nextAttemptAt = millis();
   }
+}
+
+// The network says its link went down (a Wi-Fi drop) while the session still looks alive: after
+// LINK_DOWN_GRACE_MS (a roam is back sooner) the session is closed, so the board reconnects as
+// soon as the link is back instead of after the link watchdog (1.0.2).
+void watchNetworkLink() {
+  State &s = S();
+  unsigned long now = millis();
+  if (!s.linked || !s.mqtt->connected()) {
+    s.linkDownSince = 0;
+    return;
+  }
+  if (now - s.linkCheckedAt < LINK_CHECK_MS) return;
+  s.linkCheckedAt = now;
+  if (s.net->linkUp()) {
+    s.linkDownSince = 0;
+    return;
+  }
+  if (s.linkDownSince == 0) {
+    s.linkDownSince = stamp(now);
+    return;
+  }
+  if (now - s.linkDownSince < LINK_DOWN_GRACE_MS) return;
+  s.linkDownSince = 0;
+  String why = s.net->downReason();
+  sayWarn("\nThe %s link went down%s%s%s: reconnecting\n", s.net->kind(), why.length() > 0 ? " (" : "", why.c_str(),
+          why.length() > 0 ? ")" : "");
+  s.mqtt->close();
 }
 
 // Several networks (MultiNetwork): tells the network whether IoTAPS is reached, lets it try an
@@ -3221,23 +4639,72 @@ void followNetworkSwitch() {
   s.attributesDue = true;  // net_type and the network's details changed
 }
 
+// A slow leak or fragmentation (1.0.2): free memory or the largest free block below the chip's
+// floor for LOW_MEMORY_MS in a row restarts the board before it hangs, at a quiet moment (no update
+// or setup under way, iotapsRestartAllowed()), "offline" first. Only after the memory was above
+// the floor earlier in this run: memory low from the start is said, as a restart would not heal it.
+void watchMemory() {
+  State &s = S();
+  unsigned long now = millis();
+  if (now - s.memoryCheckedAt < MEMORY_CHECK_MS) return;
+  s.memoryCheckedAt = now;
+  long heapFloor = s.plat->heapFloor(), blockFloor = s.plat->blockFloor();
+  long heap = heapFloor > 0 ? s.plat->freeHeap() : -1;
+  long block = blockFloor > 0 ? s.plat->largestBlock() : -1;
+  if (heap < 0 && block < 0) return;  // no floor, or the board cannot tell
+  bool low = (heap >= 0 && heap < heapFloor) || (block >= 0 && block < blockFloor);
+  if (!low) {
+    s.memoryWasFine = true;
+    s.lowMemorySince = 0;
+    return;
+  }
+  if (s.lowMemorySince == 0) s.lowMemorySince = stamp(now);
+  if (!s.lowMemorySaid) {
+    s.lowMemorySaid = true;
+    if (!s.memoryWasFine) {
+      sayWarn("Low memory since the start: %ld B free, largest block %ld B. A restart would not help: check the "
+              "sketch's buffers\n", heap, block);
+    } else if (s.cfg.lowMemoryRestart) {
+      sayWarn("Low memory: %ld B free, largest block %ld B; restarting in %lu min if it stays so (lowMemoryRestart)\n",
+              heap, block, LOW_MEMORY_MS / 60000);
+    } else {
+      sayWarn("Low memory: %ld B free, largest block %ld B\n", heap, block);
+    }
+  }
+  if (!s.cfg.lowMemoryRestart || !s.memoryWasFine || now - s.lowMemorySince < LOW_MEMORY_MS) return;
+  if (s.inOta || s.otaPending || s.inSetup || s.consoleHold || !iotapsRestartAllowed()) return;
+  sayWarn("Memory stayed below the floor for %lu min: restarting (lowMemoryRestart)\n", LOW_MEMORY_MS / 60000);
+  if (s.mqtt->connected()) {
+    publishAll(true);  // what is waiting goes first
+    disconnectCleanly(P::REASON_RESTART);
+  }
+  restartNow(PLANNED_LOW_MEMORY);
+}
+
 // The network's step. It may wait for the network (each wait bounded); with a task of its own
 // it never holds up loop().
 void networkTurn() {
   State &s = S();
   s.netBeatAt = millis();
+  petWatchdog();
   processRequests();
-  rollBackFailedTrial();
+  trialStep();
+  settleStart();
   if (consoleStep() || s.mqtt == nullptr) {
     s.plat->idle();
     return;
   }
+  tickRecord();
+  watchMemory();
   if (s.inSetup) {
+    markStep(STEP_SETUP);
     setupStep();
     s.plat->idle();
     return;
   }
+  lingerStep();
   followNetworkSwitch();
+  wifiChangeStep();
   if (s.otaPending && s.mqtt->connected() && iotapsOtaAllowed()) {
     s.inOta = true;  // a download is the one long wait by design: not a stuck network
     s.netState = IOTAPS_STATE_UPDATING;
@@ -3245,6 +4712,7 @@ void networkTurn() {
     s.inOta = false;
     s.netBeatAt = millis();
   }
+  watchNetworkLink();
   // A ping's reply must be read by loop() before any publish. Publishing in the same
   // turn is what turns a live session into error -9 and a TLS reconnect that fails with
   // mbedtls -1 (UNKNOWN ERROR CODE 0001).
@@ -3268,6 +4736,7 @@ void networkTurn() {
     s.lastStatusAt = millis();
   }
   if (s.linked && s.mqtt->connected()) {
+    trustStep();
     syncIfWanted();
     if (s.mqtt->connected()) publishAll(false);
     if (s.mqtt->connected() && s.groupStep != nullptr) s.groupStep(true);
@@ -3284,11 +4753,33 @@ void networkTurn() {
 
 // The turn, then what the board does now (the status LED and onStateChange read it).
 void networkStep() {
+  State &s = S();
+  s.inNetworkStep = true;
   networkTurn();
-  S().netState = computeState();
+  s.netState = computeState();
+  s.inNetworkStep = false;
+}
+
+// Where the network runs inside run(): a loop() that waits longer than the keepalive between two
+// run() calls lets the broker drop the board. Said once (1.0.2).
+void noteRunGap() {
+  State &s = S();
+  unsigned long now = millis();
+  unsigned long gap = s.lastRunAt == 0 ? 0 : now - s.lastRunAt;
+  s.lastRunAt = now;
+  if (s.runGapSaid || !s.linked || gap < (unsigned long)s.cfg.keepAliveSeconds * 1000UL) return;
+  s.runGapSaid = true;
+  sayWarn("\nloop() did not call IoTAPS.run() for %lu s, longer than the MQTT keepalive (%u s): the broker may drop "
+          "the board. Wait with IoTAPS.delay() instead of delay()\n",
+          gap / 1000, (unsigned)s.cfg.keepAliveSeconds);
 }
 
 void networkTask(void *) {
+  State &s = S();
+  if (s.cfg.watchdogSeconds > 0) {
+    s.watching = s.plat->watchTask(s.cfg.watchdogSeconds);
+    if (s.watching) say("The network task is under a %u s watchdog\n", (unsigned)s.cfg.watchdogSeconds);
+  }
   for (;;) {
     networkStep();
     delay(TASK_PAUSE_MS);
@@ -3318,7 +4809,9 @@ namespace iotaps {
 bool builtInCommand(const String &line) { return runBuiltIn(line); }
 // From an update's download, where the network runs inside run(): the LED keeps its rhythm.
 void busyTick() {
-  if (theState != nullptr && !theState->background) ledStep();
+  if (theState == nullptr) return;
+  petWatchdog();  // the download feeds the watchdog chunk by chunk (1.0.2)
+  if (!theState->background) ledStep();
 }
 time_t now() { return currentTime(); }
 // Drops the core's state (host tests start every scenario from scratch).
@@ -3332,6 +4825,7 @@ void resetForTests() {
 void holdConnection(bool hold) {
   request([hold](State &s) { s.heldWanted = hold; });
 }
+bool identifyBoard(unsigned long ms) { return identify(ms); }  // from a setup portal's poll(), on the network's side
 }  // namespace iotaps
 
 void iotapsResetLink() {
@@ -3440,6 +4934,32 @@ IoTAPSClass &IoTAPSClass::addNetwork(Network &network) {
   }
   return *this;
 }
+IoTAPSClass &IoTAPSClass::addWifi(const char *ssid, const char *password) {
+  if (theState != nullptr && theState->started) {
+    textOut().println("IoTAPS.addWifi() goes before IoTAPS.begin()");
+    return *this;
+  }
+  State &s = S();
+  const char *key = password != nullptr ? password : "";
+  if (!wifiUsable(ssid, key)) {
+    textOut().println("IoTAPS.addWifi(): a network name of 1 to 32 bytes, and a password of at most 64");
+    return *this;
+  }
+  for (uint8_t i = 0; i < s.addedWifiCount; i++) {
+    if (s.addedWifi[i].ssid == ssid) {
+      s.addedWifi[i].password = key;  // the same network again: its last password
+      return *this;
+    }
+  }
+  if (s.addedWifiCount >= WIFI_SKETCH_MAX - 1) {
+    textOut().println("IoTAPS.addWifi(): at most 4 networks beside begin()'s");
+    return *this;
+  }
+  s.addedWifi[s.addedWifiCount].ssid = ssid;
+  s.addedWifi[s.addedWifiCount].password = key;
+  s.addedWifiCount++;
+  return *this;
+}
 Network &IoTAPSClass::wifi() {
   Network *network = defaultNetwork();
   if (network != nullptr) return *network;
@@ -3484,17 +5004,11 @@ void IoTAPSClass::begin(Network &network, const IoTAPSConfig &config) {
   snprintf(s.bootId, sizeof(s.bootId), "%08lx%04lx", (unsigned long)a, (unsigned long)(b & 0xffff));
   s.storeReady = s.store != nullptr && s.store->begin();
   restoreCommands();
-  if (s.storeReady) {
-    // The boot count: kept in flash, one more for this start.
-    String json;
-    JsonDocument stats;
-    if (s.store->loadStats(json)) deserializeJson(stats, json.c_str(), json.length());
-    s.bootCount = (stats["boots"] | 0UL) + 1;
-    stats["boots"] = s.bootCount;
-    json = "";
-    serializeJson(stats, json);
-    if (!s.store->saveStats(json)) s.bootCount = 0;
-  }
+  // The last restart (1.0.2): the breadcrumb the previous run left, and the chip's reason; the
+  // boot count, the resets by kind and the crash loop kept in flash.
+  readLastReset();
+  countStart();
+  startRecord();
   configureStore();
   if (s.cfg.ledPin >= 0) {
     pinMode(s.cfg.ledPin, OUTPUT);
@@ -3512,18 +5026,28 @@ void IoTAPSClass::begin(Network &network, const IoTAPSConfig &config) {
   }
   say("\nIoTAPS device: %s (%s, IoTAPS Library v%s, %s on %s)\n", s.hasConnection ? s.conn.name.c_str() : "not set up",
       s.cfg.firmware, IOTAPS_VERSION, network.kind(), s.plat->chip());
+  if (s.lastResetPlanned != PLANNED_NONE) {
+    say("Last restart: %s, asked for by the library (%s)\n", s.plat->resetReason().c_str(), plannedName(s.lastResetPlanned));
+  } else if (s.lastResetKnown) {
+    say("Last restart: %s, in step %s after %lu s (free memory %lu B)\n", s.plat->resetReason().c_str(),
+        resetStepName(s.lastResetStep), s.lastResetUptimeS, s.lastResetHeap);
+  }
+  if (s.crashLoop > 1) say("Crash restarts in a row, each soon after starting: %lu\n", s.crashLoop);
+  if (s.txLowered) {
+    sayWarn("Brownout restarts in a row: the Wi-Fi now sends at most %u dBm. Check the power supply\n",
+            (unsigned)TX_STEPS_DBM[s.txStep - 1]);
+  } else if (s.txLimited) {
+    say("The Wi-Fi sends at most %u dBm (lowered after brownout restarts)\n", (unsigned)TX_STEPS_DBM[s.txStep - 1]);
+  }
+  leaveCrashedUpdate();
   s.begunAt = millis();
   s.offlineSince = millis();
+  s.trialTickAt = millis();
   if (!s.hasConnection && s.console == nullptr) {
     say("No connection compiled in, and this board cannot be set up over USB: fill in IoTAPSConfig\n");
   }
   sendReady();
-  String id, status;
-  if (s.storeReady && s.store->takeOtaOutcome(id, status)) {
-    s.otaId = id;
-    s.otaStatus = status;
-    reportOta();
-  }
+  takeUpdateOutcome();
   if (s.hasConnection) {
     loadSavedWifi();
     if (needsWifi()) {
@@ -3531,7 +5055,12 @@ void IoTAPSClass::begin(Network &network, const IoTAPSConfig &config) {
     } else {
       startNetwork();
     }
-    s.trusted = network.trust(s.conn.caPem.c_str());
+    // A trust bundle IoTAPS sent earlier goes first (1.0.2); the roots given are the other trust.
+    s.trustUpdates = TAKES_TRUST_BUNDLES && signingKeysBuiltIn() && s.storeReady && s.store->keepsTrust() &&
+                     network.trustUpdates();
+    if (TAKES_TRUST_BUNDLES && s.trustUpdates) loadTrustBundle();
+    s.trusted = (TAKES_TRUST_BUNDLES && s.bundleVersion > 0 && !endedBefore(s.bundleExpires) && useTrust(true)) ||
+                useTrust(false);
     if (!s.trusted) {
       say("This network cannot verify the broker certificate with the root CA given: not connecting (see README, "
           "\"Root certificates on Wi-Fi modules\")\n");
@@ -3541,6 +5070,7 @@ void IoTAPSClass::begin(Network &network, const IoTAPSConfig &config) {
     s.otaTopic = P::siblingTopic(s.conn.topic, "ota");
     s.setupTopic = P::siblingTopic(s.conn.topic, "config");
     if (rotates()) s.rotateTopic = P::siblingTopic(s.conn.topic, "rotate");
+    if (takesWifiChanges()) s.wifiTopic = P::siblingTopic(s.conn.topic, "wifi");
     s.mqtt = newSession(MQTT_BUFFER);
     // Without trust there is no TLS client to give the session: it stays unconnected.
     if (s.trusted) s.mqtt->begin(s.conn.host.c_str(), s.conn.port, network.secure());
@@ -3553,16 +5083,45 @@ void IoTAPSClass::begin(Network &network, const IoTAPSConfig &config) {
   s.netBeatAt = millis();
   s.background = s.cfg.backgroundNetwork && s.plat->startTask(networkTask, nullptr);
   if (s.background) say("The network runs beside loop(): going offline never holds up the sketch\n");
+  // Without a task the network runs inside run(): loop() is watched only when the sketch asks.
+  if (!s.background && s.cfg.watchLoop && s.cfg.watchdogSeconds > 0) {
+    s.watching = s.plat->watchTask(s.cfg.watchdogSeconds);
+    if (s.watching) say("loop() is under a %u s watchdog: wait with IoTAPS.delay()\n", (unsigned)s.cfg.watchdogSeconds);
+  }
 }
 
 void IoTAPSClass::run() {
   if (theState == nullptr || !theState->started) return;
   State &s = S();
-  s.runCalls++;
-  if (!s.background) networkStep();
+  s.runCalls = s.runCalls + 1;  // not ++: deprecated on a volatile since C++20 (the ESP32 core's)
+  s.runAtMs = millis() | 1;  // for the breadcrumb: the sketch is still calling (1.0.2)
+  if (!s.background) {
+    noteRunGap();
+    networkStep();
+  }
   sketchStep();
   String key, text;
   if (terminal.take(key, text)) virtualWrite(key.c_str(), text);
+}
+
+void IoTAPSClass::delay(unsigned long ms) {
+  // A plain wait with a network task of its own, before begin(), and from inside a network step
+  // (a hook that waits): the network is served elsewhere, or must not be entered twice.
+  if (theState == nullptr || !theState->started || theState->background || theState->inNetworkStep) {
+    ::delay(ms);
+    return;
+  }
+  State &s = S();
+  unsigned long start = millis();
+  for (;;) {
+    if (millis() - start >= ms) return;
+    networkStep();
+    s.lastRunAt = millis();  // the connection was served: not a gap
+    unsigned long elapsed = millis() - start;
+    if (elapsed >= ms) return;
+    unsigned long left = ms - elapsed;
+    ::delay(left < TASK_PAUSE_MS ? left : TASK_PAUSE_MS);
+  }
 }
 
 bool IoTAPSClass::connected() const {
@@ -3979,10 +5538,10 @@ void IoTAPSClass::setConfigSkipLimit(uint8_t windows) {
 void IoTAPSClass::restart() {
   State &s = S();
   if (s.plat == nullptr) s.plat = &platform();
-  if (!s.started) restartNow();
+  if (!s.started) restartNow(PLANNED_RESTART);
   request([](State &st) { st.restartWanted = true; });
   unsigned long asked = millis();
-  while (s.background && millis() - asked < RESTART_WAIT_MS) delay(10);
-  restartNow();
+  while (s.background && millis() - asked < RESTART_WAIT_MS) ::delay(10);
+  restartNow(PLANNED_RESTART);
 }
 #endif

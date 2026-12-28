@@ -61,6 +61,11 @@ inline T constrain(T value, L low, H high) {
 }
 #endif
 
+// Text kept in flash on the boards (the setup page, 1.0.2) is ordinary memory here.
+#ifndef PROGMEM
+#define PROGMEM
+#endif
+inline void *memcpy_P(void *dest, const void *src, size_t length) { return memcpy(dest, src, length); }
 #include "Print.h"
 #include "Stream.h"
 #include "IPAddress.h"

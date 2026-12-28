@@ -1,0 +1,140 @@
+name: CI
+
+# Compiles the examples on one pinned core per board family and builds the Linux port. Every job must
+# pass before a release tag: a missing core or library fails the job instead of being skipped.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    name: Compile (${{ matrix.board }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The classic ESP32 takes Minimal SPIFFS (the default 1.25 MB app slot is too small) and
+          # Huge APP for Bluetooth setup.
+          - board: esp32
+            fqbn: esp32:esp32:esp32:PartitionScheme=min_spiffs
+            platforms: |
+              - name: esp32:esp32
+                source-url: https://espressif.github.io/arduino-esp32/package_esp32_index.json
+                version: 4.0.0
+            extra-libraries: ""
+            sketches: |
+              - examples/Basic
+              - examples/WifiSetup
+              - examples/DeviceIdLogin
+              - examples/DeviceEvents
+              - examples/DefineStyle
+              - examples/Hooks
+          - board: esp32-bluetooth
+            fqbn: esp32:esp32:esp32:PartitionScheme=huge_app
+            platforms: |
+              - name: esp32:esp32
+                source-url: https://espressif.github.io/arduino-esp32/package_esp32_index.json
+                version: 4.0.0
+            extra-libraries: ""
+            sketches: |
+              - examples/BleSetup
+          - board: esp32c3
+            fqbn: esp32:esp32:esp32c3:PartitionScheme=min_spiffs
+            platforms: |
+              - name: esp32:esp32
+                source-url: https://espressif.github.io/arduino-esp32/package_esp32_index.json
+                version: 4.0.0
+            extra-libraries: ""
+            sketches: |
+              - examples/Basic
+              - examples/DeviceIdLogin
+              - examples/BleSetup
+          - board: esp8266
+            fqbn: esp8266:esp8266:nodemcuv2
+            platforms: |
+              - name: esp8266:esp8266
+                source-url: https://arduino.esp8266.com/stable/package_esp8266com_index.json
+                version: 3.1.2
+            extra-libraries: ""
+            sketches: |
+              - examples/Basic
+              - examples/WifiSetup
+              - examples/DeviceIdLogin
+              - examples/DeviceEvents
+          - board: picow
+            fqbn: rp2040:rp2040:rpipicow:flash=2097152_1048576
+            platforms: |
+              - name: rp2040:rp2040
+                source-url: https://github.com/earlephilhower/arduino-pico/releases/download/global/package_rp2040_index.json
+                version: 6.5.0
+            extra-libraries: ""
+            sketches: |
+              - examples/Basic
+              - examples/WifiSetup
+              - examples/DeviceIdLogin
+          - board: uno-r4-wifi
+            fqbn: arduino:renesas_uno:unor4wifi
+            platforms: |
+              - name: arduino:renesas_uno
+                version: 1.6.0
+            extra-libraries: ""
+            sketches: |
+              - examples/Basic
+              - examples/DeviceIdLogin
+          - board: mkr1010
+            fqbn: arduino:samd:mkrwifi1010
+            platforms: |
+              - name: arduino:samd
+                version: 1.8.14
+            extra-libraries: |
+              - name: WiFiNINA
+                version: 2.1.1
+              - name: SSLClient
+                version: 1.6.11
+            sketches: |
+              - examples/Basic
+              - examples/DeviceIdLogin
+          - board: uno-link
+            fqbn: arduino:avr:uno
+            platforms: |
+              - name: arduino:avr
+                version: 1.8.8
+            extra-libraries: ""
+            sketches: |
+              - examples/LinkUno
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/compile-sketches@v1
+        with:
+          fqbn: ${{ matrix.fqbn }}
+          platforms: ${{ matrix.platforms }}
+          libraries: |
+            - source-path: ./
+            - name: MQTT
+              version: 2.6.0
+            - name: ArduinoJson
+              version: 7.4.3
+            ${{ matrix.extra-libraries }}
+          sketch-paths: ${{ matrix.sketches }}
+          enable-deltas-report: false
+          enable-warnings-report: true
+
+  linux:
+    name: Linux build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the compiler and OpenSSL
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq g++ make libssl-dev
+      - name: Fetch MQTT and ArduinoJson
+        run: |
+          git clone --depth 1 --branch v2.6.0 https://github.com/256dpi/arduino-mqtt.git "$RUNNER_TEMP/libs/MQTT"
+          git clone --depth 1 --branch v7.4.3 https://github.com/bblanchon/ArduinoJson.git "$RUNNER_TEMP/libs/ArduinoJson"
+      - name: Build
+        run: ARDUINO_LIBS="$RUNNER_TEMP/libs" make -j4 -C linux

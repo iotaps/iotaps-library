@@ -17,6 +17,7 @@ LIBS := -lssl -lcrypto -lpthread
 
 LIB_CXX := $(ROOT)/src/iotaps/Core.cpp $(ROOT)/src/iotaps/Protocol.cpp $(ROOT)/src/iotaps/Values.cpp \
            $(ROOT)/src/iotaps/Ota.cpp $(ROOT)/src/iotaps/Sha256.cpp $(ROOT)/src/iotaps/Ed25519.cpp $(ROOT)/src/iotaps/MqttSession.cpp \
+           $(ROOT)/src/iotaps/SetupCode.cpp $(ROOT)/src/iotaps/WifiList.cpp $(ROOT)/src/iotaps/WifiChange.cpp \
            $(ROOT)/linux/shim/Shim.cpp $(ROOT)/linux/LinuxClients.cpp $(ROOT)/linux/LinuxPlatform.cpp \
            $(ARDUINO_LIBS)/MQTT/src/MQTTClient.cpp
 LIB_C := $(wildcard $(ARDUINO_LIBS)/MQTT/src/lwmqtt/*.c)

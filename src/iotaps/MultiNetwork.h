@@ -15,6 +15,7 @@
 // longer than one network's own limits).
 #pragma once
 #include "Ports.h"
+#include "Trust.h"
 
 namespace iotaps {
 
@@ -97,12 +98,29 @@ class MultiNetwork : public Network {
     if (about.length() > 0) text += String(", ") + about;
     return text;
   }
+  void trustMode(uint8_t mode) override {
+    for (int i = 0; i < count_; i++) nets_[i]->trustMode(mode);
+  }
+  // tls_trust (1.0.2): the trust that ends first among the networks that took the roots, since
+  // through that one the board stops reaching IoTAPS first.
+  const char *trustKind() override { return trustKind_; }
+  // A trust bundle goes to every network, so each must take one.
+  bool trustUpdates() override {
+    for (int i = 0; i < count_; i++) {
+      if (!nets_[i]->trustUpdates()) return false;
+    }
+    return count_ > 0;
+  }
   // Each network loads the trust itself; one that cannot verify with it is left out.
   bool trust(const char *rootCaPem) override {
     bool any = false;
+    trustKind_ = nullptr;
     for (int i = 0; i < count_; i++) {
       trusted_[i] = nets_[i]->trust(rootCaPem);
       any = any || trusted_[i];
+      if (!trusted_[i]) continue;
+      const char *own = nets_[i]->trustKind();
+      trustKind_ = trustEndingFirst(trustKind_, own != nullptr ? own : trustKindOf(rootCaPem));
     }
     if (any && !trusted_[active_]) active_ = firstTrusted(0);
     return any;
@@ -112,10 +130,17 @@ class MultiNetwork : public Network {
     return forward_;
   }
   Client &secureFor(const char *host, uint16_t port) override { return nets_[active_]->secureFor(host, port); }
+  bool limitTxPower(float dBm) override {
+    bool any = false;
+    for (int i = 0; i < count_; i++) any = nets_[i]->limitTxPower(dBm) || any;
+    return any;
+  }
   void setTimeouts(unsigned long tcpMs, uint16_t tlsSeconds) override {
     for (int i = 0; i < count_; i++) nets_[i]->setTimeouts(tcpMs, tlsSeconds);
   }
   int tlsError(char *text, size_t size) override { return count_ ? nets_[active_]->tlsError(text, size) : 0; }
+  bool linkUp() override { return count_ == 0 || nets_[active_]->linkUp(); }
+  String downReason() override { return count_ ? nets_[active_]->downReason() : String(); }
   Client *plain() override { return count_ ? nets_[active_]->plain() : nullptr; }
   void startClock() override {
     if (count_) nets_[active_]->startClock();
@@ -226,6 +251,7 @@ class MultiNetwork : public Network {
 
   Network *nets_[MAX_NETWORKS] = {nullptr, nullptr, nullptr, nullptr};
   bool trusted_[MAX_NETWORKS] = {false, false, false, false};
+  const char *trustKind_ = nullptr;  // Trust.h's names; nullptr: no network took the roots
   int count_ = 0;
   int active_ = 0;
   int probing_ = -1;  // the earlier network being tried again; -1: none
