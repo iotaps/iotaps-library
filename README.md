@@ -257,7 +257,7 @@ On the ESP32 family a new firmware runs on trial (ESP-IDF's app rollback, which 
 | Board Family | Header | Artifact Format | Rollback Protection |
 |---|---|---|---|
 | **ESP32 family** | Built-in | Application `.bin` | Trial: kept once it reaches IoTAPS, back to the previous firmware if it crashes or cannot reach IoTAPS |
-| **ESP8266** | Built-in | Application `.bin` | Dual-partition OTA slot; a crash loop is reported |
+| **ESP8266** | Built-in | Application `.bin` | Dual-partition OTA slot; a crash loop is reported. A 1 MB module (ESP-01) holds no second image, so it is updated over USB |
 | **Pico W / Pico 2 W** | Built-in (FS layout) | Application `.bin` | Core updater; a crash loop is reported |
 | **Portenta H7, GIGA R1 WiFi, Opta** | `<IoTAPSMcuboot.h>` | Signed `.bin` (MCUboot) | Trial rollback: 10 minutes with the network up, an hour in all |
 | **UNO R4 WiFi** | `<IoTAPSUnoR4Ota.h>` | Arduino `.ota` | — |
