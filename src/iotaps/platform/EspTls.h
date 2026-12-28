@@ -4,8 +4,12 @@
 #if defined(ESP32) || defined(ESP8266)
 
 #include <WiFiClientSecure.h>
+#if defined(ESP32)
+#include <esp_heap_caps.h>
+#endif
 
 #include "../Ports.h"
+#include "../Trust.h"
 #include "LetsEncryptY.h"
 
 namespace iotaps {
@@ -36,7 +40,9 @@ class ReservedClient : public Client {
 
   static void hold() {
     if (reserve_ != nullptr) return;
-    reserve_ = static_cast<uint8_t *>(malloc(RESERVE));
+    // Internal RAM, where the handshake needs the hole: on a board with PSRAM a plain malloc of
+    // this size may land in PSRAM, and freeing it would leave the internal heap as it was (1.0.2).
+    reserve_ = static_cast<uint8_t *>(heap_caps_malloc(RESERVE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
   }
 
  private:
@@ -48,7 +54,7 @@ class ReservedClient : public Client {
     // so mbedTLS gets that hole; while connected, mbedTLS holds it without wasting a second
     // 48 KB block. On failure or stop(), hold() reclaims it before anything fragments it.
     if (reserve_ != nullptr) {
-      free(reserve_);
+      heap_caps_free(reserve_);
       reserve_ = nullptr;
     }
     int ok = connect();
@@ -82,16 +88,43 @@ class EspTls {
   Client &broker() { return broker_; }
 #endif
 
+  // IoTAPSConfig::tlsTrust (1.0.2), before trust().
+  void mode(uint8_t trustMode) { mode_ = trustMode; }
+  // What trust() made of the roots (Trust.h).
+  const char *kind() const { return kind_; }
+  // Only the ESP32's TLS takes a trust bundle (Ports.h Network::trustUpdates).
+#if defined(ESP32)
+  static constexpr bool takesBundles = true;
+#else
+  static constexpr bool takesBundles = false;
+#endif
+
   bool trust(const char *pem) {
     if (pem == nullptr || strstr(pem, "-----BEGIN CERTIFICATE-----") == nullptr) return false;
 #if defined(ESP32)
-    // ISRG Root X1 is 4096-bit and this chip's RSA accelerator cannot check it. A public
-    // Let's Encrypt bundle is replaced by the 2048-bit YR intermediates alone, so the
-    // handshake does not also parse the 4096-bit roots (that failed as SSL -32512).
-    pem_ = withLetsEncryptY(pem);
+    if (mode_ == IOTAPS_TRUST_BUNDLE) {
+      // A trust bundle IoTAPS sent (1.0.2): exactly what it holds.
+      pem_ = pem;
+      kind_ = TRUST_BUNDLE;
+      broker_.setCACert(pem_);
+      return true;
+    }
+    if (mode_ == IOTAPS_TRUST_ROOTS && hasIsrgRoot(pem)) {
+      // Asked for (1.0.2, as measured on the ESP32): the ISRG roots as given, so the board
+      // also checks the signatures on the YR intermediate and on Root YR, both made with 4096-bit
+      // keys (Root YR's and ISRG Root X1's).
+      pem_ = pem;
+    } else {
+      // The library's choice: a public Let's Encrypt bundle is replaced by the 2048-bit YR
+      // intermediates alone, so the handshake does not also parse the 4096-bit roots (that failed
+      // as SSL -32512 in the 2.x libraries).
+      pem_ = withLetsEncryptY(pem);
+    }
+    kind_ = trustKindOf(pem_);
     broker_.setCACert(pem_);
 #else
     if (!roots_.append(pem)) return false;
+    kind_ = trustKindOf(pem);
     broker_.setTrustAnchors(&roots_);
     // The broker accepts 1 KB TLS records (max fragment length); the 16 KB default receive
     // buffer leaves too little memory for the handshake.
@@ -148,6 +181,8 @@ class EspTls {
   }
 
  private:
+  uint8_t mode_ = IOTAPS_TRUST_AUTO;
+  const char *kind_ = nullptr;
 #if defined(ESP32)
   const char *pem_ = nullptr;
   WiFiClientSecure broker_;

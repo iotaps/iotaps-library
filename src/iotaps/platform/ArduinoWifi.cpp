@@ -156,7 +156,8 @@ class ModuleWifi : public Network {
     ssid_ = ssid;
     password_ = password;
   }
-  void begin() override {}
+  // A network given again (several Wi-Fi networks, 1.0.2) is joined at the next step.
+  void begin() override { started_ = false; }
   bool step(unsigned long now) override {
     if (WiFi.status() == WL_CONNECTED) return true;
     if (started_ && now - startedAt_ < RETRY_MS) return false;
@@ -172,6 +173,7 @@ class ModuleWifi : public Network {
     WiFi.disconnect();
     started_ = false;
   }
+  bool linkUp() override { return WiFi.status() == WL_CONNECTED; }
   String describe() override {
     IPAddress ip = WiFi.localIP();
     char text[48];

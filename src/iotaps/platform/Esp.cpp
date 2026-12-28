@@ -5,11 +5,27 @@
 #if defined(ESP32) || defined(ESP8266)
 #include "../../IoTAPS.h"
 #include "EspWifi.h"
+// A Wi-Fi change's sealed password (1.0.2): PSA on the ESP32 from core 4 (mbedTLS 4), BearSSL on
+// the ESP8266; older ESP32 cores take no Wi-Fi changes.
+#if defined(ESP32) && defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 4
+#include "BleCrypto.h"
+#define IOTAPS_ESP_AEAD EspBleCrypto
+#elif defined(ESP8266)
+#include "BearAead.h"
+#define IOTAPS_ESP_AEAD BearAead
+#endif
 #if defined(ESP32)
 #include <Preferences.h>
+#include <nvs.h>
 #include <Update.h>
 #include <esp_freertos_hooks.h>
+#include <esp_idf_version.h>
+#include <esp_ota_ops.h>
+#if ESP_IDF_VERSION_MAJOR >= 5
+#include <esp_app_desc.h>
+#endif
 #include <esp_system.h>
+#include <esp_task_wdt.h>
 #include <soc/soc_caps.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -78,17 +94,7 @@ class EspStore : public Store {
     }
     return prefs_.putString("wifi", json) == json.length();
   }
-  bool loadConnection(String &json) override {
-    size_t length = prefs_.getBytesLength("connection");
-    if (length == 0) return false;
-    char *buffer = (char *)malloc(length + 1);
-    if (buffer == nullptr) return false;
-    prefs_.getBytes("connection", buffer, length);
-    buffer[length] = '\0';
-    json = buffer;
-    free(buffer);
-    return true;
-  }
+  bool loadConnection(String &json) override { return loadBlob("connection", json); }
   bool saveConnection(const String &json) override {
     return prefs_.putBytes("connection", json.c_str(), json.length()) == json.length();
   }
@@ -117,8 +123,31 @@ class EspStore : public Store {
     return json.length() > 0;
   }
   bool saveStats(const String &json) override { return prefs_.putString("stats", json) == json.length(); }
+  // A trust bundle from IoTAPS (1.0.2, up to about 6 KB): kept only while NVS keeps a page and 2 KB
+  // more free, so the readings kept offline, the commands and the counters still find room.
+  bool keepsTrust() const override { return true; }
+  bool loadTrust(String &json) override { return loadBlob("trust", json); }
+  bool saveTrust(const String &json) override {
+    nvs_stats_t stats;
+    if (nvs_get_stats(nullptr, &stats) != ESP_OK) return false;
+    long room = ((long)stats.free_entries - NVS_PAGE_ENTRIES) * 32 + (long)prefs_.getBytesLength("trust");
+    if ((long)json.length() + 2048 > room) return false;
+    return prefs_.putBytes("trust", json.c_str(), json.length()) == json.length();
+  }
 
  private:
+  static const long NVS_PAGE_ENTRIES = 126;  // 32-byte entries in one 4 KB page
+  bool loadBlob(const char *key, String &json) {
+    size_t length = prefs_.getBytesLength(key);
+    if (length == 0) return false;
+    char *buffer = (char *)malloc(length + 1);
+    if (buffer == nullptr) return false;
+    prefs_.getBytes(key, buffer, length);
+    buffer[length] = '\0';
+    json = buffer;
+    free(buffer);
+    return true;
+  }
   Preferences prefs_;
   EspNvsLog log_;
   bool logReady_ = false;
@@ -160,6 +189,35 @@ class EspUpdater : public Updater {
     Update.end(false);
 #endif
   }
+#if defined(ESP32)
+  // The app rollback of ESP-IDF (1.0.2; Arduino-ESP32 builds its bootloaders with it): an update
+  // starts as PENDING_VERIFY, and its bootloader goes back to the previous app when it restarts
+  // before it is marked valid. Without a bootloader that does, no start is a trial.
+  bool trialBoot() override {
+    esp_ota_img_states_t state;
+    return esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK &&
+           state == ESP_OTA_IMG_PENDING_VERIFY;
+  }
+  void confirm() override { esp_ota_mark_app_valid_cancel_rollback(); }
+  // Restarts into the previous app when there is one; returns only when there is none.
+  bool rollBack() override { return esp_ota_mark_app_invalid_rollback_and_reboot() == ESP_OK; }
+  // The other app slot holds the image the bootloader gave up (aborted or marked invalid).
+  bool rolledBack() override {
+    const esp_partition_t *invalid = esp_ota_get_last_invalid_partition();
+    const esp_partition_t *other = esp_ota_get_next_update_partition(nullptr);
+    return invalid != nullptr && other != nullptr && invalid->address == other->address;
+  }
+  String imageId() override {
+#if ESP_IDF_VERSION_MAJOR >= 5
+    const esp_app_desc_t *app = esp_app_get_description();
+#else
+    const esp_app_desc_t *app = esp_ota_get_app_description();
+#endif
+    char hex[17];
+    for (int i = 0; i < 8; i++) snprintf(hex + 2 * i, 3, "%02x", app->app_elf_sha256[i]);
+    return String(hex);
+  }
+#endif
 
  private:
   String error() {
@@ -172,15 +230,25 @@ class EspUpdater : public Updater {
 };
 
 #if defined(ESP32)
+// The library's breadcrumb (ResetRecord.h, 1.0.2): RTC memory, which a reset, a watchdog and a
+// panic leave as it was.
+RTC_NOINIT_ATTR ResetRecord rtcRecord;
+#else
+// The ESP8266's RTC user memory is 128 blocks of 4 bytes; the library takes the last 8, so a
+// sketch's own use from block 0 (deep-sleep counters, WiFi.shutdown()) does not meet it.
+const uint32_t RTC_RECORD_BLOCK = 128 - sizeof(ResetRecord) / 4;
+#endif
+
+#if defined(ESP32)
 // CPU load, an estimate: the idle task's hook counts how often each core is idle; the highest
 // rate seen is taken as 100 % idle. Early readings (before the board was ever idle) read low.
 volatile uint32_t idleTicks[2] = {0, 0};
 bool idleCore0() {
-  idleTicks[0]++;
+  idleTicks[0] = idleTicks[0] + 1;  // C++20 deprecates ++ on a volatile
   return true;
 }
 bool idleCore1() {
-  idleTicks[1]++;
+  idleTicks[1] = idleTicks[1] + 1;  // C++20 deprecates ++ on a volatile
   return true;
 }
 #endif
@@ -252,6 +320,15 @@ class EspPlatform : public Platform {
     return (long)ESP.getMaxFreeBlockSize();
 #endif
   }
+  // Where a board is about to fail (1.0.2): the Wi-Fi driver and lwIP cannot get their buffers.
+  // The ESP8266's are IoTAPS's "critical" health levels; the ESP32 needs more for its Wi-Fi stack.
+#if defined(ESP32)
+  long heapFloor() override { return 16 * 1024; }
+  long blockFloor() override { return 8 * 1024; }
+#else
+  long heapFloor() override { return 6 * 1024; }
+  long blockFloor() override { return 3 * 1024; }
+#endif
   uint32_t random32() override {
 #if defined(ESP32)
     return esp_random();
@@ -260,6 +337,22 @@ class EspPlatform : public Platform {
 #endif
   }
   void restart() override { ESP.restart(); }
+  bool keepsResetRecord() override { return true; }
+  void loadResetRecord(ResetRecord &record) override {
+#if defined(ESP32)
+    memcpy(&record, &rtcRecord, sizeof(record));
+#else
+    ESP.rtcUserMemoryRead(RTC_RECORD_BLOCK, reinterpret_cast<uint32_t *>(&record), sizeof(record));
+#endif
+  }
+  void saveResetRecord(const ResetRecord &record) override {
+#if defined(ESP32)
+    memcpy(&rtcRecord, &record, sizeof(record));
+#else
+    ESP.rtcUserMemoryWrite(RTC_RECORD_BLOCK, reinterpret_cast<uint32_t *>(const_cast<ResetRecord *>(&record)),
+                           sizeof(record));
+#endif
+  }
   Stream *console() override {
     if (!consoleReady_) {
       // The console's connection message is one long line (the certificates are in it).
@@ -280,6 +373,12 @@ class EspPlatform : public Platform {
   SetupPortal *setupPortal() override { return wifiSetupPortal(); }
 #if defined(ESP32)
   SetupPortal *bleSetupPortal() override { return iotaps::bleSetupPortal(); }
+#endif
+#if defined(IOTAPS_ESP_AEAD)
+  BleAead *aead() override {
+    static IOTAPS_ESP_AEAD cipher;  // made on the first Wi-Fi change
+    return &cipher;
+  }
 #endif
   // Between two network steps and in long loops (an update's download): lets the RTOS run. On
   // the ESP32 a yield never lets the idle task in, so every 100 ms the network sleeps one tick
@@ -309,17 +408,50 @@ class EspPlatform : public Platform {
 #endif
     return ok == pdPASS;
   }
+  // Nothing waits on the network while it holds the lock, so a wait of seconds means a holder is
+  // stuck: said once, then the wait goes on (the shared values are not safe without it; 1.0.2).
   void lock() override {
-    if (mutex_ != nullptr) xSemaphoreTakeRecursive(mutex_, portMAX_DELAY);
+    if (mutex_ == nullptr) return;
+    bool said = false;
+    while (xSemaphoreTakeRecursive(mutex_, pdMS_TO_TICKS(LOCK_SAY_MS)) != pdTRUE) {
+      if (!said) textOut().println("IoTAPS: waited 5 s for the library's lock; something holding it is stuck");
+      said = true;
+    }
   }
   void unlock() override {
     if (mutex_ != nullptr) xSemaphoreGiveRecursive(mutex_);
   }
+  // The task watchdog: the calling task under it, and the watchdog made to restart the board
+  // (Arduino's configuration only warns) after `seconds`, keeping the idle tasks it already
+  // watched (1.0.2).
+  bool watchTask(unsigned long seconds) override {
+    uint32_t idle = 0;
+#if CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0
+    idle |= 1u << 0;
+#endif
+#if CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1
+    idle |= 1u << 1;
+#endif
+#if ESP_IDF_VERSION_MAJOR >= 5
+    esp_task_wdt_config_t config = {};
+    config.timeout_ms = seconds * 1000UL;
+    config.idle_core_mask = idle;
+    config.trigger_panic = true;
+    if (esp_task_wdt_reconfigure(&config) != ESP_OK && esp_task_wdt_init(&config) != ESP_OK) return false;
+#else
+    (void)idle;
+    if (esp_task_wdt_init(seconds, true) != ESP_OK) return false;
+#endif
+    esp_err_t added = esp_task_wdt_add(nullptr);
+    return added == ESP_OK || added == ESP_ERR_INVALID_ARG;  // already watched: fine
+  }
+  void feedWatchdog() override { esp_task_wdt_reset(); }
 #endif
 
  private:
 #if defined(ESP32)
   static const uint32_t TASK_STACK = 16384;  // a TLS handshake and an update's download
+  static const uint32_t LOCK_SAY_MS = 5000;
   SemaphoreHandle_t mutex_ = nullptr;
   bool hooked_ = false;
   uint32_t lastTicks_ = 0;
@@ -345,4 +477,12 @@ Network *defaultNetwork() {
 }
 
 }  // namespace iotaps
+
+#if defined(ESP32) && defined(CONFIG_APP_ROLLBACK_ENABLE)
+// Arduino-ESP32 keeps a new app at once (initArduino) unless this says the sketch keeps it later
+// (1.0.2): the library keeps it once it reached IoTAPS (EspUpdater::confirm), so a firmware that
+// crashes before that goes back to the previous one. An app another updater installed (ArduinoOTA)
+// is kept in IoTAPS.begin().
+extern "C" bool verifyRollbackLater() { return true; }
+#endif
 #endif

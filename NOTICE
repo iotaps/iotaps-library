@@ -17,10 +17,14 @@ CRYPTOGRAPHIC IMPLEMENTATIONS
 -----------------------------
 - SHA-256 (src/iotaps/Sha256.cpp) is implemented from the public FIPS 180-4
   specification.
-- Ed25519 signature verification and SHA-512 (src/iotaps/Ed25519.cpp)
+- Ed25519 signature verification, SHA-512 and X25519 (src/iotaps/Ed25519.cpp)
   follow the public-domain TweetNaCl algorithm structure by Daniel J.
   Bernstein, Wesley Janssen, Tanja Lange, Peter Schwabe, Matthew Dempsky,
   and Sjaak Smetsers.
+- AES-128-GCM on the boards comes from each core's own crypto library
+  (mbedTLS PSA on the ESP32, BearSSL on the ESP8266 and the Pico W). The
+  AES-128-GCM in tests/host/aes_gcm_ref.cpp, for the host tests only, is
+  implemented from the public FIPS 197 and NIST SP 800-38D specifications.
 
 THIRD-PARTY DEPENDENCIES (NOT BUNDLED)
 --------------------------------------
@@ -33,3 +37,7 @@ subject to their own respective licenses:
 - SSLClient (optional, external TLS adapters) — MIT / BearSSL License
 - Ethernet, WiFiNINA, WiFiS3 (Arduino, opt.)  — LGPL-2.1 License
 - OpenSSL (optional, Linux/Raspberry Pi)      — Apache-2.0 License
+
+THIRD-PARTY CODE IN THE TESTS (NOT PART OF THE LIBRARY)
+--------------------------------------------------------
+- doctest (tests/host/third_party/doctest.h, Viktor Kirilov) — MIT License

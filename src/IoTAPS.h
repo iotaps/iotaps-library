@@ -1,4 +1,4 @@
-// IoTAPS Library v1.0.1: connect a board to IoTAPS with datastreams over verified MQTT/TLS.
+// IoTAPS Library v1.0.2: connect a board to IoTAPS with datastreams over verified MQTT/TLS.
 //
 // The shortest sketch: four lines from the device's Connect tab, above the include.
 //
@@ -79,10 +79,11 @@
 #include <functional>
 #include <initializer_list>
 #include <time.h>
-#define IOTAPS_VERSION "1.0.1"
+#define IOTAPS_VERSION "1.0.2"
 #define IOTAPS_UNIVERSAL 1
 
 #include "iotaps/Boards.h"
+#include "iotaps/Trust.h"  // IOTAPS_TRUST_* for IoTAPSConfig::tlsTrust
 // The #define style (Library v1): both values or neither.
 #if defined(IOTAPS_DEVICE_ID) && !defined(IOTAPS_DEVICE_SECRET)
 #error "IOTAPS_DEVICE_ID needs IOTAPS_DEVICE_SECRET too: copy both from the device's Connect tab, above #include <IoTAPS.h>"
@@ -97,6 +98,8 @@
 #endif
 // The longest text value IoTAPS accepts (telemetry envelope v1).
 #define IOTAPS_MAX_TEXT 1024
+// IoTAPSConfig::configSkipLimit's default: the library chooses (1.0.2).
+#define IOTAPS_SKIP_AUTO 255
 
 // What the board is doing (IoTAPS.state(), the status LED, onStateChange).
 enum IoTAPSState : uint8_t {
@@ -131,6 +134,11 @@ struct IoTAPSConfig {
   const char *password = "";
   const char *topic = "";     // v1/<organization>/<project>/<device>/telemetry
   const char *rootCa = "";    // PEM: the broker certificate's roots; empty: IOTAPS_DEFAULT_ROOT_CA
+  // How an ESP32 trusts IoTAPS's Let's Encrypt certificate (1.0.2; other boards use the roots
+  // they are given): IOTAPS_TRUST_AUTO, the library's choice (the Let's Encrypt YR intermediates,
+  // valid until 2028-09-02); IOTAPS_TRUST_ROOTS, ISRG Root X1 and X2 as given (rootCa, or the
+  // console's USB setup), checking the 4096-bit signatures on the board. Reported as tls_trust.
+  uint8_t tlsTrust = IOTAPS_TRUST_AUTO;
   // Reported as the `firmware` attribute and to the console.
   const char *firmware = "iotaps-arduino " IOTAPS_VERSION;
   // Reported to the console; empty: the chip ("esp32", "esp32s3", "esp8266", "rp2040"...).
@@ -154,6 +162,7 @@ struct IoTAPSConfig {
   // How often "online" is sent again on .../status (IoTAPS accepts 10 to 3600 s; clamped).
   uint16_t heartbeatSeconds = 120;
   // The MQTT keepalive; the broker publishes the will 1.5 x this after the link went silent.
+  // IoTAPS's broker takes at most 300 s: a keepalive it refuses (CONNACK 2) gives way to 45 s.
   uint16_t keepAliveSeconds = 45;
   // How long the library waits for each MQTT reply (CONNACK, SUBACK, PUBACK).
   unsigned long replyTimeoutMs = 8000;
@@ -173,6 +182,15 @@ struct IoTAPSConfig {
   // allows setting them (0: the client's own default, up to 30 s and 120 s on some boards).
   unsigned long tcpTimeoutMs = 5000;
   uint16_t tlsHandshakeSeconds = 15;
+  // TLS that cannot get memory for its handshake (mbedTLS -32512, BearSSL -1000) five times in a
+  // row since the last connection does not heal by retrying with the same heap: the board
+  // restarts cleanly to free it, when iotapsRestartAllowed() agrees (1.0.2). false: only retry.
+  bool tlsMemoryRestart = true;
+  // Free memory, or the largest free block, below the chip's floor for 10 minutes in a row (a slow
+  // leak; ESP32 16 KB / 8 KB, ESP8266 6 KB / 3 KB, Pico W 16 KB free) restarts the board cleanly
+  // before it hangs: "offline" first, then planned reason low_memory, when no update or setup is
+  // under way and iotapsRestartAllowed() agrees (1.0.2). false: only said on Serial.
+  bool lowMemoryRestart = true;
   // Run the network in a task of its own beside loop(), on boards with an RTOS or threads
   // (ESP32, Portenta/GIGA/Nicla/Opta, Linux, Pico W with FreeRTOS): loop() then never waits for
   // the network. IoTAPS.run() still runs the handlers in loop(). See README, "Offline".
@@ -185,9 +203,22 @@ struct IoTAPSConfig {
   unsigned long commandSaveMs = 5000;
   // Boards with a network task: when the network task has not come round for this long (a
   // driver that hangs), the library says so on Serial and the Logs tab and remakes the
-  // connection as soon as the task is back. It never restarts the board for it. 0 (the
-  // default): not watched. An update's download does not count.
+  // connection as soon as the task is back; still stuck after as long again, it restarts the
+  // board, when iotapsRestartAllowed() agrees (1.0.2). 0 (the default): not watched. An
+  // update's download does not count.
   unsigned long networkStuckMs = 0;
+  // The hardware watchdog (1.0.2): a network task that has not come round for this long restarts
+  // the board (ESP32: the task watchdog, which then resets instead of only warning, for every
+  // task it watches; Pico W with FreeRTOS: the chip's watchdog, from arduino-pico 6). The
+  // library's own waits are far shorter (TLS 20 s, a reply 8 s). 0: off. Where the network runs
+  // inside IoTAPS.run() nothing is watched unless watchLoop is set: a loop() that waits longer
+  // with delay() would restart the board. The ESP8266's own watchdogs (about 3 s and 8 s without
+  // a yield) stay as they are.
+  uint16_t watchdogSeconds = 60;
+  // Where the network runs inside IoTAPS.run() (Pico W without FreeRTOS, ESP32 with
+  // backgroundNetwork = false): watch loop() too, through IoTAPS.run() and IoTAPS.delay(). Only
+  // for sketches that never wait longer than watchdogSeconds between two of them.
+  bool watchLoop = false;
   // Several networks (IoTAPS.addNetwork): the board moves to the next one when the one in use has
   // had no IP connection, or has not reached IoTAPS, for failoverMs, and tries the earlier ones
   // again one every failbackMs, going back as soon as one has an IP connection.
@@ -212,10 +243,11 @@ struct IoTAPSConfig {
   // page at http://192.168.4.1 that asks for the network, its password and the setup code (on
   // Serial and on the device's Connect tab); or take the Wi-Fi over USB from the Connect tab.
   // Wi-Fi recovery (Library v1): whenever the Wi-Fi itself has been down for setupAfterMs (not
-  // IoTAPS out of reach: then the board only retries), setup opens again. Bluetooth
-  // (<IoTAPSBleSetup.h>) leaves the radio to the Wi-Fi, so the board keeps trying its network and
-  // closes setup when it is back; the hotspot takes the radio, so the board alternates
-  // configTimeoutMs of hotspot with setupAfterMs of trying its network. Boards with neither only
+  // IoTAPS out of reach: then the board only retries), setup opens again. The board keeps trying
+  // its network while setup is open and closes setup when it is back (1.0.2): Bluetooth
+  // (<IoTAPSBleSetup.h>) leaves the radio to the Wi-Fi, and the hotspot runs beside the station
+  // while no phone is on it (on Pico W with arduino-pico 6 or later; older Pico cores alternate
+  // configTimeoutMs of hotspot with setupAfterMs of trying the network). Boards with neither only
   // retry. A network sent from a phone or over USB is kept and used from then on, also over the
   // sketch's own Wi-Fi, until a different Wi-Fi is flashed. Holding setupPin LOW for 5 s forgets
   // the saved network (-1: no pin).
@@ -227,8 +259,10 @@ struct IoTAPSConfig {
   unsigned long configTimeoutMs = 600000;
   // Setup windows in a row that may close without a new network before the board stops opening
   // setup on its own and only retries its Wi-Fi, until the Wi-Fi is back or the board restarts
-  // (IoTAPS.setConfigSkipLimit; 0, the default: no limit).
-  uint8_t configSkipLimit = 0;
+  // (IoTAPS.setConfigSkipLimit; 0: no limit). IOTAPS_SKIP_AUTO (the default since 1.0.2): 2 once
+  // the board has reached IoTAPS since it started (its Wi-Fi works, it is only away), else no
+  // limit.
+  uint8_t configSkipLimit = IOTAPS_SKIP_AUTO;
   // Follow the device's "Send every" and "Send board health every" from its Settings tab in
   // IoTAPS (the retained .../config, applied live). false: publishIntervalMs and the 60 s
   // health interval of the sketch stay, and the console says the code fixes them.
@@ -463,6 +497,12 @@ class IoTAPSClass {
   //   IoTAPS.begin(WIFI_SSID, WIFI_PASSWORD, DEVICE_ID, SECRET);   // or begin(DEVICE_ID, SECRET)
   // The begin() calls without a network use them (failoverMs, failbackMs; src/iotaps/MultiNetwork.h).
   IoTAPSClass &addNetwork(iotaps::Network &network);
+  // More Wi-Fi networks the board may join (1.0.2), beside begin()'s: at most 4, before begin().
+  // With several, the board joins one in reach and moves on when it is gone, or when IoTAPS stays
+  // out of reach over it; the networks Wi-Fi setup saves (the hotspot page, Bluetooth, USB; at
+  // most 5) are among them, and go first (README, "Several Wi-Fi networks").
+  //   IoTAPS.addWifi("Office", "office-password").addWifi("Phone", "hotspot-password");
+  IoTAPSClass &addWifi(const char *ssid, const char *password);
   // The board's own Wi-Fi, for addNetwork(); on a board without Wi-Fi a network that never comes up.
   iotaps::Network &wifi();
   // Two texts. With IOTAPS_DEVICE_ID defined (and these not that ID): the Wi-Fi's name and
@@ -474,6 +514,11 @@ class IoTAPSClass {
   void beginDefined(const char *ssid, const char *password, iotaps::Network *network);
   // Call from loop() as often as possible.
   void run();
+  // Waits like delay(), and keeps the connection to IoTAPS alive meanwhile where the network runs
+  // inside run() (ESP8266 and other boards without a network task): pings, the heartbeat and
+  // queued values still go out. Command handlers wait for the next IoTAPS.run(). With a network
+  // task (ESP32...) it is a plain delay() (1.0.2).
+  void delay(unsigned long ms);
   // Connected to IoTAPS (the broker accepted the connection and the subscriptions).
   bool connected() const;
   // True when the network runs in its own task (see IoTAPSConfig::backgroundNetwork).
@@ -607,8 +652,9 @@ bool iotapsOtaAllowed();
 bool iotapsConsoleAllowed();
 // An update failed; the board did not restart and keeps running.
 void iotapsOtaFailed();
-// Kept for older sketches that define it. The library no longer restarts for a stuck network
-// task (networkStuckMs remakes the connection instead), so it no longer asks.
+// May the library restart the board now to heal itself (TLS without memory for its handshake,
+// tlsMemoryRestart; 1.0.2)? false: not now, asked again at the next chance. Default: always.
+// Going offline alone never restarts the board unless offlineRestartMs asks for it.
 bool iotapsRestartAllowed();
 // Closes the connection and starts the network again; run() then reconnects. Never restarts.
 void iotapsResetLink();
